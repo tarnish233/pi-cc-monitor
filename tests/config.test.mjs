@@ -11,13 +11,13 @@ import { loadModule } from "./helpers.mjs";
 
 const config = await loadModule("config.ts");
 const ownValues = (value) => Object.fromEntries(FIELDS.map((field) => [field, value]));
-const effective = (value) => ({ logRetentionDays: 3, logMaxMiB: 20, logBudgetMiB: 200, ...ownValues(value) });
+const effective = (value) => ({ alwaysWake: false, logRetentionDays: 3, logMaxMiB: 20, logBudgetMiB: 200, ...ownValues(value) });
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 
 async function isolated(body, explicit = false) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "independent-settings-"));
 	const file = path.join(dir, explicit ? "explicit.json" : FILE_NAME);
-	const env = { PI_CODING_AGENT_DIR: dir, PI_CC_CONFIG_FILE: explicit ? file : undefined, [OVERRIDE]: undefined, PI_MONITOR_LOG_RETENTION_DAYS: undefined, PI_MONITOR_LOG_MAX_MIB: undefined, PI_MONITOR_LOG_BUDGET_MIB: undefined };
+	const env = { PI_CODING_AGENT_DIR: dir, PI_CC_CONFIG_FILE: explicit ? file : undefined, [OVERRIDE]: undefined, PI_MONITOR_LOG_RETENTION_DAYS: undefined, PI_MONITOR_LOG_MAX_MIB: undefined, PI_MONITOR_LOG_BUDGET_MIB: undefined, PI_MONITOR_ALWAYS_WAKE: undefined };
 	const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
 	try {
 		for (const [key, value] of Object.entries(env)) {

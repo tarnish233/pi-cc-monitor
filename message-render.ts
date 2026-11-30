@@ -13,7 +13,7 @@ import {
 	type NotificationTone,
 } from "./render.ts";
 import { sanitizeDisplay } from "./log-tail.ts";
-import { displayLine, monitorRole, sourceDescription } from "./monitor-view.ts";
+import { displayLine, FORCED_WAKE_LABEL, monitorRole, sourceDescription } from "./monitor-view.ts";
 import type { NotifyPolicy } from "./notification-budget.ts";
 import type { JobSnapshot } from "./job-protocol.ts";
 import type { ObservationSource } from "./observation-source.ts";
@@ -251,7 +251,12 @@ function cardSections(details: MonitorMessageDetails, body: string[]): Notificat
 		sections.push({ heading: "Socket", lines: [displayLine(details.wsUrl)], color: "toolOutput" });
 	}
 	const limits: string[] = [];
-	if (details.notify) limits.push(`notify: output ${details.notify.output} · terminal ${details.notify.terminal}`);
+	if (details.notify) {
+		const outputPolicy = details.cause === "output" && details.notify.output === "context" && details.notifyLevel === "turn"
+			? FORCED_WAKE_LABEL
+			: details.notify.output;
+		limits.push(`notify: output ${outputPolicy} · terminal ${details.notify.terminal}`);
+	}
 	if (!details.notify && details.notifyLevel) limits.push(`notify: ${details.notifyLevel}`);
 	if (details.persistent) limits.push("lifetime: until stopped or the session ends");
 	else if (details.timeoutMs !== undefined) limits.push(`time limit: ${formatDuration(details.timeoutMs)}`);

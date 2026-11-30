@@ -1,11 +1,11 @@
 /** Task panel projection from an observation snapshot, never from runner handles. */
 import type { MonitorSnapshot } from "./index.ts";
-import { monitorBadges, monitorRole, observationLabel, sourceDescription, stopScope } from "./monitor-view.ts";
+import { FORCED_WAKE_LABEL, forcedWakeScope, monitorBadges, monitorRole, observationLabel, sourceDescription, stopScope, watchNotifyLabel } from "./monitor-view.ts";
 import { formatDuration } from "./render.ts";
 import type { TaskDetail, TaskItem, TaskLogRef } from "./tasks.ts";
 
-export function monitorTaskItem(view: MonitorSnapshot, now: number, canStop: boolean): TaskItem {
-	const badges = monitorBadges(view);
+export function monitorTaskItem(view: MonitorSnapshot, now: number, canStop: boolean, alwaysWake = false): TaskItem {
+	const badges = monitorBadges(view, alwaysWake);
 	badges.push(formatDuration(Math.max(0, (view.endedAt ?? now) - view.createdAt)));
 	return { id: view.id, title: view.description, createdAt: view.createdAt, state: view.status,
 		role: monitorRole(view), stopConfirmation: stopScope(view), active: canStop, meta: badges.join(" · ") };
@@ -15,6 +15,7 @@ export function monitorTaskDetail(
 	view: MonitorSnapshot,
 	now: number,
 	state: { canStop: boolean; finalized: boolean; stdoutArchive: boolean; stderrArchive: boolean },
+	alwaysWake = false,
 ): TaskDetail {
 	const elapsed = Math.max(0, (view.endedAt ?? now) - view.createdAt);
 	const remaining = view.timeoutMs - elapsed;
@@ -30,6 +31,7 @@ export function monitorTaskDetail(
 	if (!view.logRemoved && state.stdoutArchive && view.outputArchivePath) logs.push({ label: "stdout (previous segment)", path: view.outputArchivePath });
 	if (!view.logRemoved && state.stderrArchive && view.stderrArchivePath) logs.push({ label: "stderr (previous segment)", path: view.stderrArchivePath });
 	const job = view.job;
+	const forced = forcedWakeScope(view, alwaysWake);
 	const sections: NonNullable<TaskDetail["sections"]> = [
 		{ title: "Observer", rows: [
 			{ label: "Status", value: view.status },
@@ -46,13 +48,13 @@ export function monitorTaskDetail(
 		] }] : []),
 		...(view.mode === "events" ? [{ title: "Observation", rows: [
 			{ label: "Rules", value: observationLabel(view.watches) },
-			...(view.watches?.map(rule => ({ label: "Watch " + rule.id, value: rule.stream + " · " + (rule.once ? "once" : "repeat") + " · " + rule.notify + " · " + (rule.fired ? "matched" : "waiting") + " · " + rule.text })) ?? []),
+			...(view.watches?.map(rule => ({ label: "Watch " + rule.id, value: `${rule.stream} · ${rule.once ? "once" : "repeat"} · ${watchNotifyLabel(rule, forced)} · ${rule.fired ? "matched" : "waiting"} · ${rule.text}` })) ?? []),
 			{ label: "Events", value: view.eventCount + " delivered" + (view.suppressedCount ? " · " + view.suppressedCount + " rate-suppressed" : "") },
 			...(view.globalSuppressedCount ? [{ label: "Session budget", value: view.globalSuppressedCount + " events suppressed; copying is independent" }] : []),
 		] }] : []),
 		{ title: "Delivery", rows: [
 			{ label: "Mode", value: view.mode === "completion" ? "completion · external job terminal report" : "events · observed source output" },
-			{ label: "Output", value: view.notify.output }, { label: "Terminal", value: view.notify.terminal },
+			{ label: "Output", value: forced === "output" ? FORCED_WAKE_LABEL : view.notify.output }, { label: "Terminal", value: view.notify.terminal },
 		] },
 		{ title: "Lifetime", rows: [
 			{ label: "Elapsed", value: formatDuration(elapsed) }, { label: "Lifetime", value: lifetime },

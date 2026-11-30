@@ -77,7 +77,7 @@ flowchart TD
 | `timeout_ms` | 只结束观察：`file`/`ws` 默认 5 分钟、上限 1 小时；`job` 来源（含 `events` 与 `completion`）默认 30 分钟、上限 2 小时 |
 | `persistent` | 本 Pi 会话内不设观察超时，不代表任务持久化或跨进程保留观察器 |
 | `loopPrompt` | 请求绑定 Loop；当前活动身份优先，旧无身份调用仅按唯一 prompt 兼容匹配，结束只停止该观察 |
-| `notify.output` | turn/context/none，仅控制实时输出；终态独立投递 |
+| `notify.output` | `turn`（默认，唤醒模型）／`context`（仅记入上下文）／`none`（静音丢弃），仅控制实时输出，终态独立投递；开启 `alwaysWake`（默认关闭）时 `context` 也会按 `turn` 唤醒，`none` 和 `watches: []` 仍静音 |
 | `watches` | events 直接匹配源输出，literal、最多 20 条、stdout/stderr/both、once/repeat；[] 静音 |
 
 job 默认 completion，其余默认 events。日志 EOF、SSH／WebSocket 断开、观察停止不是业务终态。缺失／损坏／身份不匹配的 status.json 报告 unknown；同一原始 run 的有效状态恢复后可以继续观察，不自动重提交。
@@ -124,17 +124,18 @@ update 仅接受 action/id/watches/notify，不改变源、期限或运行方式
 
 ## /monitor_settings
 
-设置仍独立保存到 `~/.pi/agent/pi-cc-monitor.json`：compactMessages、footer、logRetentionDays、logMaxMiB、logBudgetMiB。没有 Runner 选择设置或共享设置 registry。
+设置仍独立保存到 `~/.pi/agent/pi-cc-monitor.json`：compactMessages、footer、alwaysWake、logRetentionDays、logMaxMiB、logBudgetMiB。没有 Runner 选择设置或共享设置 registry。
 
 ```text
 /monitor_settings messages on
 /monitor_settings footer on
-/monitor_settings retention 3  # 天，1–30
-/monitor_settings logs 20      # MiB，1–1024，观察副本上限
-/monitor_settings budget 200   # MiB，1–10240，可回收观察产物软预算
+/monitor_settings wake off      # 默认 off：按模型参数决定；on：模型选 context 仍唤醒
+/monitor_settings retention 3   # 天，1–30
+/monitor_settings logs 20       # MiB，1–1024，观察副本上限
+/monitor_settings budget 200    # MiB，1–10240，可回收观察产物软预算
 ```
 
-独立数值环境覆盖：`PI_MONITOR_LOG_RETENTION_DAYS`、`PI_MONITOR_LOG_MAX_MIB`、`PI_MONITOR_LOG_BUDGET_MIB`，有效整数优先且不写入文件。保留／预算即时作用于后续清理，日志限额作用于新观察器。
+独立环境覆盖：`PI_MONITOR_ALWAYS_WAKE`（布尔）、`PI_MONITOR_LOG_RETENTION_DAYS`、`PI_MONITOR_LOG_MAX_MIB`、`PI_MONITOR_LOG_BUDGET_MIB`，有效值优先且不写入文件。`alwaysWake` 与保留／预算变更即时作用于运行中的观察器与后续清理，日志限额作用于新观察器。
 
 路径跟随 `PI_CODING_AGENT_DIR`。新文件缺失时安全继承旧 pi-cc.json 的本包有效 boolean，已有新文件不补读旧值。`PI_CC_CONFIG_FILE` 显式指定路径则禁用旧文件回读。保存保留未知键、锁和原子写入，失败不覆盖不可读文件。
 

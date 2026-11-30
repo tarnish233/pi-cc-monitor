@@ -1,5 +1,14 @@
 # Changelog — pi-cc-monitor
 
+## [0.19.0] - 2026-11-30
+
+### Added
+- Add `alwaysWake` setting (default `false`, env `PI_MONITOR_ALWAYS_WAKE`, `/monitor_settings wake on|off`, TUI label `Live output wake: always | model`). When enabled, live output whose effective notify level is `"context"` (via `notify.output` or a watch rule's `notify`) is promoted to `"turn"` so it wakes the model; `notify.output: "none"`, `watches: []`, and infrastructure warnings (`sourceGap`, budget summary, copy-write degradation) remain untouched. Toggling the setting takes effect immediately on already-running observations.
+- Surface the forced wake override in `startReceipt` / `updateReceipt` (`Note: the user's alwaysWake setting is on...`), `monitor_list` / `/tasks` list badges and detail views (`context → turn (forced)` for both policy-level and active watch-level `context`), and expanded live output cards.
+
+### Changed
+- Clarify `notify.output` and watch `notify` descriptions in `tool-schema.ts` and `prompts.ts`: `turn` (default) wakes the model, `context` records without waking, `none` drops live output; omit `notify` unless the user asks for quieter output, watch rules can only be quieter than `notify.output`, and the user's `alwaysWake` setting may treat `context` as `turn`.
+
 ## [0.18.1] - 2026-11-28
 
 ### Changed

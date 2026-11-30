@@ -6,7 +6,7 @@ import test from "node:test";
 import { loadModule } from "./helpers.mjs";
 const config = await loadModule("config.ts");
 const { registerSettingsCommand } = await loadModule("settings.ts");
-const ENVS = ["PI_CC_CONFIG_FILE", "PI_MONITOR_LOG_RETENTION_DAYS", "PI_MONITOR_LOG_MAX_MIB", "PI_MONITOR_LOG_BUDGET_MIB"];
+const ENVS = ["PI_CC_CONFIG_FILE", "PI_MONITOR_LOG_RETENTION_DAYS", "PI_MONITOR_LOG_MAX_MIB", "PI_MONITOR_LOG_BUDGET_MIB", "PI_MONITOR_ALWAYS_WAKE"];
 async function isolated(body, initial = {}) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "monitor-policy-")), file = path.join(dir, "settings.json");
 	const before = Object.fromEntries(ENVS.map((k) => [k, process.env[k]]));
@@ -71,14 +71,42 @@ test("the native single-page panel cycles numeric presets and locks overridden v
 		h.ctx.ui.custom = (factory) => new Promise((resolve) => { panel = factory({requestRender() {}}, {fg: (_r,t) => t, bold: (t) => t}, {}, resolve); });
 		const done = h.command.handler("", h.ctx);
 		assert.match(panel.render(100).join("\n"), /Artifact retention/);
-		panel.handleInput("\x1b[B"); panel.handleInput("\x1b[B"); panel.handleInput(" ");
+		for (let i = 0; i < 3; i++) panel.handleInput("\x1b[B");
+		panel.handleInput(" ");
 		assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).logRetentionDays, 7);
 		panel.handleInput("\x1b"); await done;
 		process.env.PI_MONITOR_LOG_MAX_MIB = "5"; config.invalidateConfig();
 		const reopened = h.command.handler("", h.ctx);
-		for (let i = 0; i < 3; i++) panel.handleInput("\x1b[B");
+		for (let i = 0; i < 4; i++) panel.handleInput("\x1b[B");
 		panel.handleInput(" ");
 		assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).logMaxMiB, undefined);
 		panel.handleInput("\x1b"); await reopened;
+	});
+});
+
+test("alwaysWake defaults to false, toggles via /monitor_settings wake and TUI 3rd row, and honors PI_MONITOR_ALWAYS_WAKE", async () => {
+	await isolated(async (file) => {
+		assert.equal(config.loadConfig().alwaysWake, false);
+		const h = host();
+		await h.command.handler("wake on", h.ctx);
+		assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).alwaysWake, true);
+		assert.equal(config.loadConfig().alwaysWake, true);
+		assert.equal(h.changes.at(-1).id, "pi-cc-monitor:config");
+		process.env.PI_MONITOR_ALWAYS_WAKE = "off"; config.invalidateConfig();
+		assert.equal(config.loadConfig().alwaysWake, false);
+		assert.equal(config.envOverride("alwaysWake"), "PI_MONITOR_ALWAYS_WAKE=off");
+		process.env.PI_MONITOR_ALWAYS_WAKE = "bogus"; config.invalidateConfig();
+		assert.equal(config.envOverride("alwaysWake"), undefined);
+		assert.equal(config.loadConfig().alwaysWake, true);
+		await h.command.handler("wake off", h.ctx);
+		assert.equal(config.loadConfig().alwaysWake, false);
+		let panel;
+		h.ctx.mode = "tui";
+		h.ctx.ui.custom = (factory) => new Promise((resolve) => { panel = factory({requestRender() {}}, {fg: (_r,t) => t, bold: (t) => t}, {}, resolve); });
+		const done = h.command.handler("", h.ctx);
+		assert.match(panel.render(100).join("\n"), /Live output wake/);
+		panel.handleInput("\x1b[B"); panel.handleInput("\x1b[B"); panel.handleInput(" ");
+		assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).alwaysWake, true);
+		panel.handleInput("\x1b"); await done;
 	});
 });

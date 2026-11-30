@@ -430,8 +430,10 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	}
 
 	function deliverOutput(record: MonitorRecord, lines: string[], count: number, requested: OutputLevel, suppressed = 0): void {
-		const level = outputLevel(record.notify.output, requested);
-		if (disposed || level === "none") return;
+		const chosen = outputLevel(record.notify.output, requested);
+		if (disposed || chosen === "none") return;
+		// The user's always-wake setting overrides a model-chosen "context"; none/[] still mute.
+		const level = chosen === "context" && loadConfig().alwaysWake ? "turn" : chosen;
 		if (!outputBudget.take()) {
 			record.globalSuppressedCount += count;
 			globallySuppressed.set(record.id, (globallySuppressed.get(record.id) ?? 0) + count);
@@ -899,7 +901,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 				const rulesChanged = oldRules !== JSON.stringify(record.matcher?.snapshot()), outputChanged = policy.output !== record.notify.output; record.notify = policy;
 				if (rulesChanged || outputChanged) { record.batcher?.discard(); record.outputLines?.stdout.clear(); record.outputLines?.stderr.clear(); record.pendingLevel = undefined; forgetSuppression(record.id); }
 				tasks.changed(); const value = { ...receipt(record), updated: true };
-				return { content: [{ type: "text" as const, text: updateReceipt(snapshotMonitor(record), before) }], details: value, structuredContent: value };
+				return { content: [{ type: "text" as const, text: updateReceipt(snapshotMonitor(record), before, loadConfig().alwaysWake) }], details: value, structuredContent: value };
 			}
 			if (params.action !== undefined && params.action !== "start") throw new Error("action must be start or update");
 			if (params.id !== undefined) throw new Error("id requires explicit action=update"); if (!params.description?.trim()) throw new Error("description is required");
@@ -919,7 +921,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 			const bindingNote = params.loopPrompt?.trim() && !record.loopObservationGroup
 				? "\nNo Loop activity bound; this observation remains independent."
 				: "";
-			return { content: [{ type: "text" as const, text: startReceipt(snapshotMonitor(record)) + overlapNote + bindingNote }], details: value, structuredContent: value };
+			return { content: [{ type: "text" as const, text: startReceipt(snapshotMonitor(record), loadConfig().alwaysWake) + overlapNote + bindingNote }], details: value, structuredContent: value };
 		},
 	});
 
@@ -984,7 +986,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 			lastCtx = ctx;
 			const list = [...monitors.values()].map(snapshotMonitor);
 			// monitorListText([]) is "No monitors." — the empty case needs no branch.
-			const text = monitorListText(list);
+			const text = monitorListText(list, Date.now(), loadConfig().alwaysWake);
 			return {
 				content: [{ type: "text" as const, text }],
 				details: { monitors: list },
@@ -997,8 +999,8 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	const tasks = registerTaskProvider(pi, {
 		id: "monitor", label: "Monitor",
 		list() {
-			const now = Date.now();
-			return [...monitors.values()].map(record => monitorTaskItem(snapshotMonitor(record), now, isActive(record)));
+			const now = Date.now(), alwaysWake = loadConfig().alwaysWake;
+			return [...monitors.values()].map(record => monitorTaskItem(snapshotMonitor(record), now, isActive(record), alwaysWake));
 		},
 		detail(item) {
 			const record = monitors.get(item.id);
@@ -1008,7 +1010,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 				canStop: isActive(record), finalized: record.finalized === true,
 				stdoutArchive: !view.logRemoved && !!view.outputArchivePath && fs.existsSync(view.outputArchivePath),
 				stderrArchive: !view.logRemoved && !!view.stderrArchivePath && fs.existsSync(view.stderrArchivePath),
-			});
+			}, loadConfig().alwaysWake);
 		},
 		async stop(id: string): Promise<TaskStopResult> {
 			const record = monitors.get(id);
@@ -1020,10 +1022,10 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 
 	registerSettingsCommand(pi);
 
-	// A Monitor setting changed: the footer follows.
-	pi.events.on(CONFIG_CHANNEL, () => {
+	// A Monitor setting changed: the footer, task panel and maintenance follow.
+	const unsubscribeConfig = pi.events.on(CONFIG_CHANNEL, () => {
 		invalidateConfig();
-		// Footer and retention/budget changes take effect without restarting work.
+		// refreshStatus() already calls tasks.changed() for open /tasks overlays.
 		refreshStatus();
 		scheduleArtifactSweep();
 	});
@@ -1054,6 +1056,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		unsubscribeLoopStopped?.();
 		unsubscribeObservationAdoption?.();
 		unsubscribeCapability?.();
+		unsubscribeConfig?.();
 		completions.dispose();
 		if (artifactInterval) clearInterval(artifactInterval);
 		if (artifactSweepTimer) clearTimeout(artifactSweepTimer);

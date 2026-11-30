@@ -58,19 +58,48 @@ export function monitorIdentity(view: MonitorView): string {
 	return `${monitorRole(view)} #${view.id} · ${displayLine(view.description)}`;
 }
 
+export type ForcedWakeScope = "output" | "watch" | undefined;
+export const FORCED_WAKE_LABEL = "context → turn (forced)";
+const FORCED_WAKE_NOTE = 'Note: the user\'s alwaysWake setting is on; notify "context" is treated as "turn" (none and watches [] still mute).';
+
+function isActiveRule(rule: WatchState): boolean {
+	return !(rule.once && rule.fired);
+}
+
+function rulesExhausted(watches: WatchState[] | undefined): boolean {
+	return watches !== undefined && watches.length > 0 && !watches.some(isActiveRule);
+}
+
 export function observationLabel(watches: WatchState[] | undefined): string {
 	if (watches === undefined) return "all stdout";
 	if (!watches.length) return "muted";
-	if (watches.every((rule) => rule.once && rule.fired)) return "rules exhausted";
+	if (rulesExhausted(watches)) return "rules exhausted";
 	return `${watches.length} rule${watches.length === 1 ? "" : "s"}`;
 }
 
-export function monitorBadges(view: MonitorView): string[] {
+/** Which level of live output the user's alwaysWake setting promotes from context to turn. */
+export function forcedWakeScope(view: MonitorView, alwaysWake = false): ForcedWakeScope {
+	if (!alwaysWake || view.mode !== "events" || view.notify.output === "none" || view.watches?.length === 0 || rulesExhausted(view.watches)) return undefined;
+	if (view.notify.output === "context") return "output";
+	if (view.watches?.some((rule) => rule.notify === "context" && isActiveRule(rule))) return "watch";
+	return undefined;
+}
+
+export function watchNotifyLabel(rule: WatchState, forced: ForcedWakeScope): string {
+	return forced !== undefined && rule.notify === "context" && isActiveRule(rule) ? FORCED_WAKE_LABEL : (rule.notify ?? "turn");
+}
+
+export function monitorBadges(view: MonitorView, alwaysWake = false): string[] {
 	const badges: string[] = [];
 	if (view.mode === "events") {
 		if (view.notify.output === "none" || view.watches?.length === 0) badges.push("output muted");
-		else if (view.watches?.length && view.watches.every((rule) => rule.once && rule.fired)) badges.push("rules exhausted");
-		else if (view.notify.output === "context") badges.push("output context");
+		else if (rulesExhausted(view.watches)) badges.push("rules exhausted");
+		else {
+			const forced = forcedWakeScope(view, alwaysWake);
+			if (forced === "output") badges.push(`output ${FORCED_WAKE_LABEL}`);
+			else if (forced === "watch") badges.push(`watch ${FORCED_WAKE_LABEL}`);
+			else if (view.notify.output === "context") badges.push("output context");
+		}
 		const count = view.eventCount ?? 0;
 		badges.push(`${count} event${count === 1 ? "" : "s"}`);
 		if (view.suppressedCount) badges.push(`${view.suppressedCount} suppressed`);
@@ -90,7 +119,7 @@ export function monitorBadges(view: MonitorView): string[] {
 }
 
 /** First two lines are the operation receipt; paths and model guidance remain available. */
-export function startReceipt(view: MonitorView): string {
+export function startReceipt(view: MonitorView, alwaysWake = false): string {
 	const lifetime = view.persistent ? "session lifetime" : `time limit ${formatDuration(view.timeoutMs)}`;
 	const lines = [`Started ${monitorIdentity(view)}`, `${view.mode} · ${lifetime}`];
 	if (view.source) lines.push(`source: ${sourceDescription(view.source)}`);
@@ -99,6 +128,7 @@ export function startReceipt(view: MonitorView): string {
 	}
 	if (view.job) lines.push(`external job: ${view.job.jobId} / ${view.job.runId} · ${view.job.runner.name} #${view.job.runner.id} · reported ${view.job.state}`);
 	if (view.notify.output !== "turn") lines.push(`notify: output ${view.notify.output} · terminal ${view.notify.terminal}`);
+	if (forcedWakeScope(view, alwaysWake)) lines.push(FORCED_WAKE_NOTE);
 	lines.push(`stdout: ${view.outputPath}`, `stderr: ${view.stderrPath}`);
 	if (view.outputArchivePath) lines.push(`previous stdout (if rotated): ${view.outputArchivePath}`);
 	if (view.stderrArchivePath) lines.push(`previous stderr (if rotated): ${view.stderrArchivePath}`);
@@ -126,7 +156,7 @@ function conditions(watches: WatchState[] | undefined): string {
 	return JSON.stringify(watches?.map(({ fired: _fired, ...rule }) => rule)) ?? "all stdout";
 }
 
-export function updateReceipt(view: MonitorView, before: ObservationPolicy): string {
+export function updateReceipt(view: MonitorView, before: ObservationPolicy, alwaysWake = false): string {
 	const changes: string[] = [];
 	if (conditions(before.watches) !== conditions(view.watches)) {
 		const old = before.watches === undefined ? "all stdout" : String(before.watches.length);
@@ -138,6 +168,7 @@ export function updateReceipt(view: MonitorView, before: ObservationPolicy): str
 		`Updated ${monitorIdentity(view)}`,
 		changes.length ? changes.join(" · ") : "No policy changes.",
 		"Observation/notification policy only; work and lifetime unchanged.",
+		...(forcedWakeScope(view, alwaysWake) ? [FORCED_WAKE_NOTE] : []),
 	].join("\n");
 }
 
@@ -160,12 +191,12 @@ export function stopReceipt(view: MonitorView, stopped: boolean, finalLines?: st
 }
 
 /** A snapshot, not a live status stream. Complete fields stay in structuredContent. */
-export function monitorListText(list: MonitorView[], now = Date.now()): string {
+export function monitorListText(list: MonitorView[], now = Date.now(), alwaysWake = false): string {
 	if (!list.length) return "No monitors.";
 	return list.map((view) => {
 		const state = displayLine(view.status ?? "unknown").padEnd(12);
 		const role = monitorRole(view).padEnd(12);
-		const meta = monitorBadges(view);
+		const meta = monitorBadges(view, alwaysWake);
 		if (view.createdAt !== undefined) meta.push(formatDuration(Math.max(0, (view.endedAt ?? now) - view.createdAt)));
 		if (view.job) meta.push(`job ${view.job.jobId} / ${view.job.runId}`);
 		if (view.source) meta.push(`source ${sourceDescription(view.source)}`);

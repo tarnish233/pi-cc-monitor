@@ -3,6 +3,7 @@ import test from "node:test";
 import { loadModule } from "./helpers.mjs";
 
 const { monitorRole, monitorBadges, monitorListText, observationLabel, startReceipt, updateReceipt, stopReceipt, stopScope } = await loadModule("monitor-view.ts");
+const { monitorTaskDetail } = await loadModule("monitor-task-view.ts");
 const record = (extra = {}) => ({
   id: "abcd1234", kind: "job", mode: "completion", description: "build", status: "running",
   timeoutMs: 600000, persistent: false, notify: { output: "turn", terminal: "turn" },
@@ -117,4 +118,44 @@ test("an observation receipt never claims an already-finished external job has n
   const view = record({ kind: "job", job }); const receipt = startReceipt(view);
   assert.match(receipt, /external job may already be running or finished/); assert.match(receipt, /verifies no business result/); assert.doesNotMatch(receipt, /No result exists yet/);
   assert.match(monitorListText([view]), /job failed · job exit 7/);
+});
+
+test("alwaysWake surfaces forced-wake badges, receipts and task details consistently, and ignores muted/exhausted/completion", () => {
+  const detailState = { canStop: true, finalized: false, stdoutArchive: false, stderrArchive: false };
+  const rowValue = (view, label, alwaysWake) => monitorTaskDetail({ ...view, source: { kind: "file", stdout: "/tmp/a.log", from: "tail" } }, 2000, detailState, alwaysWake).rows.find((r) => r.label === label)?.value;
+  const ctxView = record({ kind: "file", mode: "events", notify: { output: "context", terminal: "turn" } });
+  const watchCtxView = record({ kind: "file", mode: "events", watches: [rule({ id: "wctx", notify: "context" })] });
+  const mutedView = record({ kind: "file", mode: "events", watches: [], notify: { output: "context", terminal: "turn" } });
+  const noneWatchView = record({ kind: "file", mode: "events", watches: [rule({ id: "wctx", notify: "context" })], notify: { output: "none", terminal: "turn" } });
+  const completionCtxView = record({ kind: "job", mode: "completion", notify: { output: "context", terminal: "turn" } });
+  const exhaustedCtxView = record({ kind: "file", mode: "events", watches: [rule({ id: "done", once: true, fired: true, notify: "context" })], notify: { output: "context", terminal: "turn" } });
+  const partialExhaustedView = record({ kind: "file", mode: "events", watches: [rule({ id: "done", once: true, fired: true, notify: "context" }), rule({ id: "live", notify: "turn" })] });
+
+  assert.ok(monitorBadges(ctxView, true).includes("output context → turn (forced)"));
+  assert.ok(monitorBadges(watchCtxView, true).includes("watch context → turn (forced)"));
+  assert.match(monitorListText([ctxView, watchCtxView], 2000, true), /output context → turn \(forced\)[\s\S]*watch context → turn \(forced\)/);
+  assert.equal(rowValue(ctxView, "Output", true), "context → turn (forced)");
+  assert.equal(rowValue(watchCtxView, "Output", true), "turn");
+  assert.match(rowValue(watchCtxView, "Watch wctx", true), /context → turn \(forced\)/);
+  assert.match(startReceipt(ctxView, true), /alwaysWake setting is on/);
+  assert.match(startReceipt(watchCtxView, true), /alwaysWake setting is on/);
+  assert.match(updateReceipt(ctxView, { watches: undefined, notify: { output: "turn", terminal: "turn" } }, true), /alwaysWake setting is on/);
+  for (const quiet of [mutedView, noneWatchView, completionCtxView, exhaustedCtxView, partialExhaustedView]) {
+    assert.doesNotMatch(startReceipt(quiet, true), /alwaysWake/);
+    assert.doesNotMatch(updateReceipt(quiet, { watches: quiet.watches, notify: quiet.notify }, true), /alwaysWake/);
+    assert.equal(monitorBadges(quiet, true).some((b) => b.includes("forced")), false);
+  }
+  assert.ok(monitorBadges(mutedView, true).includes("output muted"));
+  assert.ok(monitorBadges(noneWatchView, true).includes("output muted"));
+  assert.ok(monitorBadges(exhaustedCtxView, true).includes("rules exhausted"));
+  assert.equal(rowValue(exhaustedCtxView, "Output", true), "context");
+  assert.doesNotMatch(rowValue(partialExhaustedView, "Watch done", true), /forced/);
+
+  assert.ok(monitorBadges(ctxView, false).includes("output context"));
+  assert.equal(monitorBadges(watchCtxView, false).some((b) => b.includes("forced")), false);
+  assert.equal(rowValue(ctxView, "Output", false), "context");
+  assert.doesNotMatch(rowValue(watchCtxView, "Watch wctx", false), /forced/);
+  assert.doesNotMatch(startReceipt(ctxView, false), /alwaysWake/);
+  assert.doesNotMatch(startReceipt(watchCtxView, false), /alwaysWake/);
+  assert.doesNotMatch(updateReceipt(ctxView, { watches: undefined, notify: { output: "turn", terminal: "turn" } }, false), /alwaysWake/);
 });

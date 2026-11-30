@@ -5,8 +5,20 @@ import { loadModule } from './helpers.mjs';
 import { fixtureGroup, createHarness, until, startReady } from './runtime-harness.mjs';
 import { createJob } from './observation-fixtures.mjs';
 const { OutputBudget, outputLevel } = await loadModule('notification-budget.ts');
+const config = await loadModule('config.ts');
 function h(t, options) { const value = createHarness(options); t.after(() => value.close()); return value; }
 function jobResult(value) { return value.sent.filter(m => m.message.details.cause === 'job'); }
+function withAlwaysWake(t, enabled) {
+  const prev = process.env.PI_MONITOR_ALWAYS_WAKE;
+  if (enabled === undefined) delete process.env.PI_MONITOR_ALWAYS_WAKE;
+  else process.env.PI_MONITOR_ALWAYS_WAKE = enabled ? 'on' : 'off';
+  config.invalidateConfig();
+  t.after(() => {
+    if (prev === undefined) delete process.env.PI_MONITOR_ALWAYS_WAKE;
+    else process.env.PI_MONITOR_ALWAYS_WAKE = prev;
+    config.invalidateConfig();
+  });
+}
 
 test('global fixed window admits 20 output messages including refill boundaries', () => {
   let now = 0; const budget = new OutputBudget({ now: () => now });
@@ -15,10 +27,14 @@ test('global fixed window admits 20 output messages including refill boundaries'
   now = 60000; assert.equal(budget.take(), true); for (let i = 1; i < 20; i++) assert.equal(budget.take(), true); assert.equal(budget.take(), false);
   assert.equal(outputLevel('none', 'turn'), 'none'); assert.equal(outputLevel('context', 'turn'), 'context'); assert.equal(outputLevel('turn', 'context'), 'context');
 });
-test('context output does not request a turn, but the external terminal result does', async t => {
+test('context output does not request a turn by default (alwaysWake off), but the external terminal result does', async t => {
+  withAlwaysWake(t, undefined);
   const value = h(t), job = createJob(value.cwd, { stdout: 'CONTEXT\n' });
-  await value.call('Monitor', { source: job.source, mode: 'events', description: 'context', notify: { output: 'context' } });
-  assert.ok(await until(() => value.sent.some(m => m.message.details.cause === 'output'))); assert.equal(value.sent[0].options.triggerTurn, false);
+  const started = await value.call('Monitor', { source: job.source, mode: 'events', description: 'context', notify: { output: 'context' } });
+  assert.doesNotMatch(started.content[0].text, /alwaysWake/);
+  assert.ok(await until(() => value.sent.some(m => m.message.details.cause === 'output')));
+  assert.equal(value.sent[0].options.triggerTurn, false);
+  assert.equal(value.sent[0].message.details.notifyLevel, 'context');
   job.status('succeeded'); assert.ok(await until(() => jobResult(value).length === 1)); assert.equal(jobResult(value)[0].options.triggerTurn, true); assert.ok(value.sent.every(m => m.message.content.length <= 3000));
 });
 test('output none keeps copies and reports job failure without failing observation', async t => {
@@ -43,11 +59,57 @@ test('monitor_stop drains pre-stop output synchronously into tool receipt withou
   assert.equal(value.sent.length, 0);
   assert.equal(JSON.parse(fs.readFileSync(watched.fixture.statusPath)).state, 'running'); assert.equal(fs.readFileSync(watched.fixture.stdout, 'utf8'), 'READY\n');
 });
-test('live context ceiling is not raised by turn-level watch rules; job terminal remains turn', async t => {
+test('live context ceiling and watch-level context stay quiet when alwaysWake is off; job terminal remains turn', async t => {
+  withAlwaysWake(t, false);
   const value = h(t), job = createJob(value.cwd, { stdout: 'CEILING\n' });
   await value.call('Monitor', { source: job.source, mode: 'events', description: 'ceiling', watches: [{ id: 'line', text: 'CEILING', notify: 'turn' }], notify: { output: 'context' } });
   assert.ok(await until(() => value.sent.some(m => m.message.details.cause === 'output'))); assert.equal(value.sent.find(m => m.message.details.cause === 'output').options.triggerTurn, false);
+  const watchJob = createJob(value.cwd, { stdout: 'WATCH_QUIET\n' });
+  const watched = await value.call('Monitor', { source: watchJob.source, mode: 'events', description: 'watch quiet', watches: [{ id: 'q', text: 'WATCH_QUIET', notify: 'context' }] });
+  assert.ok(await until(() => value.sent.some(m => m.message.details.monitorId === watched.details.taskId && m.message.details.cause === 'output')));
+  const watchMsg = value.sent.find(m => m.message.details.monitorId === watched.details.taskId && m.message.details.cause === 'output');
+  assert.equal(watchMsg.options.triggerTurn, false);
+  assert.equal(watchMsg.message.details.notifyLevel, 'context');
   job.status('succeeded'); assert.ok(await until(() => jobResult(value).length === 1)); assert.equal(jobResult(value)[0].options.triggerTurn, true);
+});
+test('alwaysWake promotes context output and context watches to turn wakes, toggles live, and keeps none/[] muted', async t => {
+  withAlwaysWake(t, true);
+  const value = h(t), job = createJob(value.cwd, { stdout: 'CTX_ONE\n' });
+  const started = await value.call('Monitor', { source: job.source, mode: 'events', description: 'forced wake', notify: { output: 'context' } });
+  assert.match(started.content[0].text, /alwaysWake setting is on/);
+  assert.ok(await until(() => value.sent.some(m => m.message.details.cause === 'output')));
+  const first = value.sent.find(m => m.message.details.cause === 'output');
+  assert.equal(first.options.triggerTurn, true);
+  assert.equal(first.message.details.notifyLevel, 'turn');
+  assert.equal(first.message.details.notify.output, 'context');
+  // Toggling alwaysWake off applies immediately to already-running observations.
+  process.env.PI_MONITOR_ALWAYS_WAKE = 'off';
+  await value.emitBus('pi-cc-monitor:config', {});
+  fs.appendFileSync(job.stdout, 'CTX_TWO\n');
+  assert.ok(await until(() => value.sent.filter(m => m.message.details.cause === 'output').length === 2));
+  const second = value.sent.filter(m => m.message.details.cause === 'output')[1];
+  assert.equal(second.options.triggerTurn, false);
+  assert.equal(second.message.details.notifyLevel, 'context');
+  // Re-enable alwaysWake and verify watch-level notify:"context" wakes, while watches:[] and notify.output:"none" stay muted.
+  process.env.PI_MONITOR_ALWAYS_WAKE = 'on';
+  await value.emitBus('pi-cc-monitor:config', {});
+  const watchJob = createJob(value.cwd, { stdout: 'WATCH_CTX\n' });
+  const watched = await value.call('Monitor', { source: watchJob.source, mode: 'events', description: 'watch ctx', watches: [{ id: 'w', text: 'WATCH_CTX', notify: 'context' }] });
+  assert.match(watched.content[0].text, /alwaysWake setting is on/);
+  assert.ok(await until(() => value.sent.some(m => m.message.details.monitorId === watched.details.taskId && m.message.details.cause === 'output')));
+  const watchMsg = value.sent.find(m => m.message.details.monitorId === watched.details.taskId && m.message.details.cause === 'output');
+  assert.equal(watchMsg.options.triggerTurn, true);
+  assert.equal(watchMsg.message.details.notifyLevel, 'turn');
+  const mutedJob = createJob(value.cwd, { stdout: 'MUTED\n', state: 'succeeded' });
+  const muted = await value.call('Monitor', { source: mutedJob.source, mode: 'events', description: 'muted empty watches', watches: [], notify: { output: 'context' } });
+  assert.doesNotMatch(muted.content[0].text, /alwaysWake/);
+  assert.ok(await until(() => value.sent.some(m => m.message.details.monitorId === muted.details.taskId && m.message.details.cause === 'job')));
+  assert.equal(value.sent.some(m => m.message.details.monitorId === muted.details.taskId && m.message.details.cause === 'output'), false);
+  const noneJob = createJob(value.cwd, { stdout: 'NONE_EVENTS\n', state: 'succeeded' });
+  const noneEvents = await value.call('Monitor', { source: noneJob.source, mode: 'events', description: 'muted output none', notify: { output: 'none' } });
+  assert.doesNotMatch(noneEvents.content[0].text, /alwaysWake/);
+  assert.ok(await until(() => value.sent.some(m => m.message.details.monitorId === noneEvents.details.taskId && m.message.details.cause === 'job')));
+  assert.equal(value.sent.some(m => m.message.details.monitorId === noneEvents.details.taskId && m.message.details.cause === 'output'), false);
 });
 test('loop-silent stop still delivers the accounting summary for suppressed output', async t => {
   const originalTake = OutputBudget.prototype.take, originalRemaining = OutputBudget.prototype.remainingMs;

@@ -14,7 +14,7 @@ export const { settingsPanel, registerSettingsCommand } = createPluginSettings<P
 	title: "Monitor",
 	channel: CONFIG_CHANNEL,
 	store,
-	usageHint: "Usage: /monitor_settings <item> <value>  (messages/footer: on|off; retention: days; logs/budget: MiB)",
+	usageHint: "Usage: /monitor_settings <item> <value>  (messages/footer/wake: on|off; retention: days; logs/budget: MiB)",
 	specs: [
 		{
 			field: "compactMessages",
@@ -29,6 +29,13 @@ export const { settingsPanel, registerSettingsCommand } = createPluginSettings<P
 			on: "on",
 			off: "off",
 			description: "One line in Pi's footer while monitors run: 2 monitors.",
+		},
+		{
+			field: "alwaysWake",
+			label: "Live output wake",
+			on: "always",
+			off: "model",
+			description: "always: live output the model asked to record as context still wakes it (none and watches [] still mute). model: honor the notify level the model chose.",
 		},
 		{
 			field: "logRetentionDays",
@@ -62,6 +69,7 @@ export const { settingsPanel, registerSettingsCommand } = createPluginSettings<P
 		footer: "footer",
 		status: "footer",
 		statusline: "footer",
+		wake: "alwaysWake",
 		retention: "logRetentionDays",
 		logs: "logMaxMiB",
 		logmax: "logMaxMiB",

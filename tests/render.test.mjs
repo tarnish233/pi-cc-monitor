@@ -556,3 +556,26 @@ test("job terminal notices in events mode stay in Status rather than Output", ()
 	assert.match(card.text, /validated status-file report/);
 	assert.equal(card.text.includes("Output"), false, "status-file prose must not appear as job Output");
 });
+
+test("expanded live output cards show forced wake promotion in Limits without affecting terminal or context-only cards", () => {
+	const forced = render(eventMessage("monitor mon1 · forced wake\nSTEP 1", {
+		kind: "file", mode: "events", cause: "output", status: "running",
+		notify: { output: "context", terminal: "turn" }, notifyLevel: "turn",
+	}), true);
+	assert.match(forced.text, /notify: output context → turn \(forced\) · terminal turn/);
+	assert.doesNotMatch(forced.text, /context only/);
+
+	const quiet = render(eventMessage("monitor mon1 · quiet context\nSTEP 1", {
+		kind: "file", mode: "events", cause: "output", status: "running",
+		notify: { output: "context", terminal: "turn" }, notifyLevel: "context",
+	}), true);
+	assert.match(quiet.text, /notify: output context · terminal turn/);
+	assert.match(quiet.text, /context only/);
+
+	const terminal = render(eventMessage("monitor mon1 · job done\n[External job j1 / r1: succeeded, exit code 0.]", {
+		kind: "job", mode: "events", cause: "job", status: "completed",
+		notify: { output: "context", terminal: "turn" }, notifyLevel: "turn",
+	}), true);
+	assert.match(terminal.text, /notify: output context · terminal turn/);
+	assert.doesNotMatch(terminal.text, /forced/);
+});
