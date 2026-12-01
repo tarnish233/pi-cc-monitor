@@ -1,10 +1,11 @@
 /**
  * Observation only: typed files, external job status or WebSocket sources.
- * Business tasks are submitted through an external runner. Stop/reload/exit
- * closes observation handles, connections and copies, never the runner's job.
+ * Business tasks are submitted through an external runner. Reload replaces
+ * observation handles and reconnects to the same source, never the runner's job.
  */
 import fs from "node:fs";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { invalidateConfig, loadConfig } from "./config.ts";
@@ -12,12 +13,12 @@ import { generateId } from "./plugin-settings.ts";
 import { CONFIG_CHANNEL, registerSettingsCommand } from "./settings.ts";
 import { KILL_CONFIRMATION_MS } from "./process.ts";
 import { MONITOR_DESCRIPTION, MONITOR_LIST_SNIPPET, MONITOR_PROMPT_GUIDELINES, MONITOR_SNIPPET, MONITOR_STOP_SNIPPET, MONITOR_TIMEOUTS } from "./prompts.ts";
-import { capEventLines, LineBatcher, MAX_BATCH_CHARS, MAX_LINE_CHARS, RateLimiter } from "./stream.ts";
+import { capEventLines, LineBatcher, MAX_BATCH_CHARS, MAX_LINE_CHARS, RateLimiter, type RateLimiterCheckpoint } from "./stream.ts";
 import { readLogTail, sanitizeDisplay, type LogTail } from "./log-tail.ts";
-import { DEFAULT_NOTIFY, OutputBudget, outputLevel, strongerLevel, type NotifyPolicy, type OutputLevel } from "./notification-budget.ts";
-import { OutputLines, WatchRules, validateWatches, type WatchRule, type WatchState, type OutputStream } from "./watches.ts";
-import { cleanOldLogDirectories, createLogDirectory, createTaskDirectory, markTaskReady, setTaskProcess, LOG_CLEANUP_INTERVAL_MS, type TaskDirectory } from "./log-store.ts";
-import { FileObservation, normalizeSource, cloneSource, type ObservationSource, type FileSource, type JobSource, type SocketSource } from "./observation-source.ts";
+import { DEFAULT_NOTIFY, OutputBudget, outputLevel, strongerLevel, type NotifyPolicy, type OutputLevel, type OutputBudgetCheckpoint } from "./notification-budget.ts";
+import { OutputLines, WatchRules, validateWatches, type WatchRule, type WatchState, type OutputStream, type OutputLineCheckpoint } from "./watches.ts";
+import { assertTaskWritable, cleanOldLogDirectories, createLogDirectory, createTaskDirectory, markTaskReady, ownsLogDirectory, setTaskProcess, LOG_CLEANUP_INTERVAL_MS, type LogDirectory, type TaskDirectory } from "./log-store.ts";
+import { FileObservation, normalizeSource, cloneSource, type ObservationSource, type FileSource, type JobSource, type SocketSource, type FileObservationCheckpoint } from "./observation-source.ts";
 import { ObservationLog } from "./observation-log.ts";
 import type { JobSnapshot } from "./job-protocol.ts";
 import { MonitorParameters, MonitorReceiptSchema, MonitorSnapshotSchema } from "./tool-schema.ts";
@@ -28,7 +29,8 @@ import { renderMonitorMessage } from "./message-render.ts";
 import { monitorListText, startReceipt, stopReceipt, updateReceipt } from "./monitor-view.ts";
 import { monitorTaskDetail, monitorTaskItem } from "./monitor-task-view.ts";
 
-import { advertiseObservationMonitor, LOOP_OBSERVATION_ADOPT_CHANNEL, LOOP_OBSERVATION_BIND_CHANNEL, LOOP_STOPPED_CHANNEL, MONITOR_EVENT_TYPE as EVENT_MESSAGE_TYPE, OBSERVATION_LINK_VERSION, type ObservationBinding } from "./observation-link.ts";
+import { advertiseObservationMonitor, hasObservationOwner, LOOP_OBSERVATION_ADOPT_CHANNEL, LOOP_OBSERVATION_BIND_CHANNEL, LOOP_STOPPED_CHANNEL, MONITOR_EVENT_TYPE as EVENT_MESSAGE_TYPE, OBSERVATION_LINK_VERSION, type ObservationBinding } from "./observation-link.ts";
+import { afterReload, createReloadHandoff, isReloading, trackReloads } from "./reload-handoff.ts";
 import { TerminalOutbox } from "./terminal-outbox.ts";
 export { LOOP_OBSERVATION_ADOPT_CHANNEL, LOOP_OBSERVATION_BIND_CHANNEL, LOOP_STOPPED_CHANNEL, EVENT_MESSAGE_TYPE };
 const STATUS_KEY = "monitor";
@@ -40,25 +42,30 @@ export const STOPPED_NOTICE = "[Monitor stopped — observation only; external w
 export type MonitorStatus = "running" | "stopping" | "stop_timeout" | "stopped" | "exited" | "completed" | "timed_out" | "failed" | "flooded";
 export type MonitorMode = "completion" | "events";
 interface ManagedLogs { directory: TaskDirectory; maxBytes: number; truncated: boolean; removed: boolean; ready?: boolean; error?: string }
-export interface MonitorRecord {
+/** Data that can survive an invalidated Pi runtime. */
+interface MonitorData {
 	id: string; kind: "file" | "job" | "ws"; mode: MonitorMode; description: string;
 	source: ObservationSource; job?: JobSnapshot; wsUrl?: string;
-	timeoutMs: number; persistent: boolean; createdAt: number;
+	timeoutMs: number; persistent: boolean; createdAt: number; deadlineAt?: number; armed?: boolean;
 	eventCount: number; suppressedCount: number; globalSuppressedCount: number;
-	notify: NotifyPolicy; pendingLevel?: OutputLevel; finalBatch?: { lines: string[]; count: number }; bufferedLive?: { lines: string[]; count: number };
+	notify: NotifyPolicy; pendingLevel?: OutputLevel;
 	status: MonitorStatus; endedAt?: number; loopPrompt?: string;
 	/** Stable Loop activity identity, exposed only in asynchronous message details. */
 	loopObservationGroup?: string;
 	logs: ManagedLogs;
+	sourceGap?: boolean; sourceError?: string; warningAt?: Partial<Record<"source" | "gap", number>>;
+	finalized?: boolean; tails?: { stdout: LogTail; stderr: LogTail }; logError?: string;
+}
+interface MonitorRuntime {
 	observer?: FileObservation; observationLog?: ObservationLog;
-	socket?: WebSocket; socketClosed?: boolean;
-	resourceActive?: boolean; sourceGap?: boolean; sourceError?: string; warningAt?: Partial<Record<"source" | "gap", number>>;
+	socket?: WebSocket; socketClosed?: boolean; resourceActive?: boolean;
 	startFailed?: boolean;
 	matcher?: WatchRules; outputLines?: { stdout: OutputLines; stderr: OutputLines };
-	finalized?: boolean; pendingStop?: Promise<boolean>; cleanupTimer?: ReturnType<typeof setTimeout>;
-	tails?: { stdout: LogTail; stderr: LogTail }; logError?: string;
+	pendingStop?: Promise<boolean>; cleanupTimer?: ReturnType<typeof setTimeout>;
 	timeoutTimer?: ReturnType<typeof setTimeout>; batcher?: LineBatcher; limiter: RateLimiter;
+	finalBatch?: { lines: string[]; count: number }; bufferedLive?: { lines: string[]; count: number };
 }
+export interface MonitorRecord extends MonitorData { runtime: MonitorRuntime }
 export type MonitorSnapshot = {
 	id: string; kind: "file" | "job" | "ws"; mode: MonitorMode; description: string;
 	source: ObservationSource; job?: JobSnapshot; watches?: WatchState[];
@@ -69,6 +76,32 @@ export type MonitorSnapshot = {
 	outputPath: string; stderrPath: string; outputArchivePath?: string; stderrArchivePath?: string;
 	logLimitBytes?: number; logTruncated?: boolean; logRemoved?: boolean; logError?: string;
 };
+
+type PendingLive = {
+	monitorId?: string;
+	message: Parameters<ExtensionAPI["sendMessage"]>[0];
+	triggerTurn: boolean;
+	count?: number;
+	outputLines?: string[];
+};
+interface ObservationCheckpoint {
+	data: MonitorData;
+	limiter: RateLimiterCheckpoint;
+	watches?: WatchState[];
+	lines?: Record<OutputStream, OutputLineCheckpoint>;
+	file?: FileObservationCheckpoint;
+	batch?: ReturnType<LineBatcher["drain"]>;
+}
+interface MonitorHandoff {
+	root?: LogDirectory;
+	records: ObservationCheckpoint[];
+	completions: ReturnType<TerminalOutbox<string>["takePending"]>;
+	live: PendingLive[];
+	budget: OutputBudgetCheckpoint;
+	suppressed: Array<[string, number]>;
+	unconfirmed: string[];
+}
+const reloadHandoff = createReloadHandoff<MonitorHandoff>("monitor");
 
 function eventsText(count: number): string {
 	return count === 0 ? "no events" : `${count} event${count === 1 ? "" : "s"}`;
@@ -124,6 +157,7 @@ function tailSection(label: "stdout" | "stderr", tail: LogTail): string[] {
 
 /** Read both logs' bounded tails once (bridging rotated `.1` archives) when the terminal notice is sent. */
 function captureCompletionTails(record: MonitorRecord): void {
+	if (record.logs.removed) return;
 	const { outputPath, stderrPath } = record.logs.directory;
 	record.tails = {
 		stdout: readLogTail(outputPath, undefined, undefined, undefined, `${outputPath}.1`),
@@ -153,7 +187,7 @@ function logDetails(record: MonitorRecord) {
 }
 
 function logNotice(record: MonitorRecord): string[] {
-	if (record.logs.removed) return ["[Task artifacts reclaimed by retention/quota; the original log files are no longer available.]"];
+	if (record.logs.removed) return ["[Observation copies are unavailable. Consult the external source for original output.]"];
 	const notes: string[] = [];
 	const archives = [record.logs.directory.outputPath + ".1", record.logs.directory.stderrPath + ".1"].filter((file) => fs.existsSync(file));
 	if (archives.length) notes.push(`[Rotated logs — read these previous segments before the current paths: ${archives.join("; ")}. A current log path alone is not the whole retained output.]`);
@@ -166,7 +200,7 @@ function logNotice(record: MonitorRecord): string[] {
 function observationDetails(record: MonitorRecord) {
 	return { kind: record.kind, mode: record.mode,
 		source: cloneSource(record.source), ...(record.job ? { job: { ...record.job, runner: { ...record.job.runner } } } : {}),
-		...(record.matcher ? { watches: record.matcher.snapshot() } : {}), timeoutMs: record.timeoutMs, persistent: record.persistent,
+		...(record.runtime.matcher ? { watches: record.runtime.matcher.snapshot() } : {}), timeoutMs: record.timeoutMs, persistent: record.persistent,
 		...(record.sourceGap ? { sourceGap: true } : {}), ...(record.sourceError ? { sourceError: record.sourceError } : {}),
 		outputPath: record.logs.directory.outputPath, stderrPath: record.logs.directory.stderrPath, ...logDetails(record), notify: { ...record.notify },
 	};
@@ -174,8 +208,8 @@ function observationDetails(record: MonitorRecord) {
 function snapshotMonitor(record: MonitorRecord): MonitorSnapshot {
 	return { id: record.id, ...observationDetails(record), description: record.description, createdAt: record.createdAt,
 		eventCount: record.eventCount, suppressedCount: record.suppressedCount, globalSuppressedCount: record.globalSuppressedCount,
-		...(record.resourceActive ? { resourceActive: true } : {}), status: record.status, ...(record.endedAt !== undefined ? { endedAt: record.endedAt } : {}),
-		...(record.loopPrompt ? { loopPrompt: record.loopPrompt } : {}), ...(record.observer?.pid !== undefined ? { observationPid: record.observer.pid } : {}),
+		...(record.runtime.resourceActive ? { resourceActive: true } : {}), status: record.status, ...(record.endedAt !== undefined ? { endedAt: record.endedAt } : {}),
+		...(record.loopPrompt ? { loopPrompt: record.loopPrompt } : {}), ...(record.runtime.observer?.pid !== undefined ? { observationPid: record.runtime.observer.pid } : {}),
 	};
 }
 // ------------------------------------------------------------------ extension
@@ -186,17 +220,15 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	const liveResources = new Map<string, MonitorRecord>();
 	const pendingEndings = new Map<string, Ending>();
 	const unsubscribeCapability = advertiseObservationMonitor(pi);
+	let savingReload = false;
+	let activatingReload = false;
+	let session: ExtensionContext["sessionManager"] | undefined;
+	let resumeTimer: ReturnType<typeof setImmediate> | undefined;
+	const canDeliver = () => !disposed && !activatingReload && !isReloading(session);
 	const isHostIdle = (): boolean => {
-		try { return lastCtx?.isIdle() === true; } catch { return false; }
+		try { return canDeliver() && lastCtx?.isIdle() === true; } catch { return false; }
 	};
-	const completions = new TerminalOutbox<string>(pi, isHostIdle, scheduleMonitorPrune);
-	type PendingLive = {
-		monitorId?: string;
-		message: Parameters<ExtensionAPI["sendMessage"]>[0];
-		triggerTurn: boolean;
-		count?: number;
-		outputLines?: string[];
-	};
+	const completions = new TerminalOutbox<string>(pi, isHostIdle, scheduleMonitorPrune, canDeliver);
 	const pendingLive: PendingLive[] = [];
 	let liveFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 	const outputBudget = new OutputBudget();
@@ -207,15 +239,18 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	let artifactSweepTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastCtx: ExtensionContext | undefined;
 
-	function outputDir(): string {
-		logDirectory ??= createLogDirectory();
+	function ownedLogDirectory(): LogDirectory {
+		if (!logDirectory || !ownsLogDirectory(logDirectory)) {
+			logDirectory?.close();
+			logDirectory = createLogDirectory();
+		}
 		startArtifactMaintenance();
-		return logDirectory.path;
+		return logDirectory;
 	}
 	function protectedArtifacts(): Set<string> {
 		const ids = new Set<string>();
 		for (const record of monitors.values()) {
-			if (record.logs && (!record.finalized || isActive(record) || record.pendingStop || completions.has(record.id) || pendingEndings.has(record.id))) ids.add(record.logs.directory.id);
+			if (record.logs && (!record.finalized || isActive(record) || record.runtime.pendingStop || completions.has(record.id) || pendingEndings.has(record.id))) ids.add(record.logs.directory.id);
 		}
 		return ids;
 	}
@@ -258,7 +293,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		const eligible = [...monitors.values()].filter((record) =>
 			record.finalized === true &&
 			!isActive(record) &&
-			!record.pendingStop &&
+			!record.runtime.pendingStop &&
 			!completions.has(record.id) &&
 			!pendingEndings.has(record.id),
 		);
@@ -354,7 +389,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	}
 
 	function flushLive(allowWake: boolean): { handedOff: boolean; wakes: boolean } {
-		if (disposed || !pendingLive.length) return { handedOff: false, wakes: false };
+		if (!canDeliver() || !pendingLive.length) return { handedOff: false, wakes: false };
 		const batch = pendingLive.splice(0);
 		updateLiveFallback();
 		const wakeIdle = allowWake && batch.some((item) => item.triggerTurn) && isHostIdle();
@@ -455,10 +490,12 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		final = false,
 		structured?: { notices: string[]; outputLines: string[]; count?: number },
 	): boolean {
-		if (disposed) return false;
+		// A terminal result being finalized during reload belongs to the new
+		// runtime. Never send it through this instance's soon-to-be stale API.
+		if (disposed && (!savingReload || cause === "output")) return false;
 		const events = record.mode === "events";
 		const description = sanitizeDisplay(record.description).replace(/\s+/g, " ").trim();
-		const exhausted = cause === "output" && record.kind !== "job" && Boolean(record.matcher?.snapshot().length) && !record.matcher!.hasRules();
+		const exhausted = cause === "output" && record.kind !== "job" && Boolean(record.runtime.matcher?.snapshot().length) && !record.runtime.matcher!.hasRules();
 		const rawHeader = `monitor ${record.id} \u00b7 ${description}${exhausted ? " (all once rules matched — call monitor_stop or update if done)" : ""}`;
 		const header = capEventLines([rawHeader], MAX_LINE_CHARS).join(" ");
 		const bodyBudget = MAX_BATCH_CHARS - header.length - 1;
@@ -477,7 +514,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 				description: record.description,
 				createdAt: record.createdAt,
 				endedAt: record.endedAt,
-				resourceActive: record.resourceActive === true,
+				resourceActive: record.runtime.resourceActive === true,
 				timeoutMs: record.timeoutMs,
 				persistent: record.persistent,
 				notify: { ...record.notify },
@@ -486,7 +523,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 				...(record.sourceGap ? { sourceGap: true } : {}),
 				...(record.sourceError ? { sourceError: record.sourceError } : {}),
 				...(record.wsUrl !== undefined ? { wsUrl: record.wsUrl } : {}),
-				...(record.matcher ? { watchCount: record.matcher.snapshot().length } : {}),
+				...(record.runtime.matcher ? { watchCount: record.runtime.matcher.snapshot().length } : {}),
 				cause,
 				lines: cause === "output" ? body : [],
 				...(structured ? { notices: structured.notices, outputLines: cappedOutput! } : {}),
@@ -577,17 +614,22 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		status: Exclude<MonitorStatus, "running" | "stopping" | "stop_timeout">;
 		cause: MonitorCause; notice?: () => { notices: string[]; tailLines?: string[] }; flush?: boolean; silent?: boolean;
 	}
-	function isActive(record: MonitorRecord): boolean { return record.status === "running" || record.status === "stopping" || record.status === "stop_timeout" || record.resourceActive === true; }
+	function isActive(record: MonitorRecord): boolean { return record.status === "running" || record.status === "stopping" || record.status === "stop_timeout" || record.runtime.resourceActive === true; }
 	function resourceAlive(record: MonitorRecord): boolean {
-		return record.observer?.active === true || record.observationLog?.active === true || !!record.socket && !record.socketClosed && record.socket.readyState !== 3;
+		return record.runtime.observer?.active === true || record.runtime.observationLog?.active === true || !!record.runtime.socket && !record.runtime.socketClosed && record.runtime.socket.readyState !== 3;
 	}
 	function releaseResource(record: MonitorRecord): boolean {
 		if (resourceAlive(record)) return false;
-		liveResources.delete(record.id);
-		record.resourceActive = false;
+		const released = liveResources.delete(record.id);
+		record.runtime.resourceActive = false;
 		setTaskProcess(record.logs.directory, null);
-		if (record.cleanupTimer) clearTimeout(record.cleanupTimer);
-		record.cleanupTimer = undefined;
+		// A resource that missed the reload close deadline is not reopened.
+		// Once it finally closes, its old directory can be collected normally.
+		if (released && disposed && record.finalized && !completions.has(record.id) && !record.logs.ready && !record.logs.removed) {
+			record.logs.ready = markTaskReady(record.logs.directory, record.endedAt ?? Date.now());
+		}
+		if (record.runtime.cleanupTimer) clearTimeout(record.runtime.cleanupTimer);
+		record.runtime.cleanupTimer = undefined;
 		if (record.finalized) discardFailedStart(record);
 		if (!liveResources.size) {
 			removeExitHook();
@@ -599,35 +641,35 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	/** Late I/O/close callbacks release ownership without touching a disposed Pi API. */
 	function onResourceInactive(record: MonitorRecord): void {
 		// An in-flight stop will confirm its own result; its finally retries this check.
-		if (record.pendingStop || !record.resourceActive || !releaseResource(record)) return;
+		if (record.runtime.pendingStop || !record.runtime.resourceActive || !releaseResource(record)) return;
 		const ending = pendingEndings.get(record.id);
 		if (ending) finalizeEnd(record, ending);
 		if (!disposed) refreshStatus();
 	}
 	function discardFailedStart(record: MonitorRecord): void {
-		if (!record.startFailed || !record.finalized || resourceAlive(record)) return;
+		if (!record.runtime.startFailed || !record.finalized || resourceAlive(record)) return;
 		completions.delete(record.id); pendingEndings.delete(record.id); forgetSuppression(record.id);
 		if (!record.logs.ready && !record.logs.removed) record.logs.ready = markTaskReady(record.logs.directory, record.endedAt ?? Date.now());
 		monitors.delete(record.id); if (!disposed) tasks.changed(); scheduleArtifactSweep();
 	}
 	function awaitCleanup(record: MonitorRecord): void {
-		if (disposed || record.cleanupTimer || !record.resourceActive) return;
-		record.cleanupTimer = setTimeout(() => { record.cleanupTimer = undefined;
+		if (disposed || record.runtime.cleanupTimer || !record.runtime.resourceActive) return;
+		record.runtime.cleanupTimer = setTimeout(() => { record.runtime.cleanupTimer = undefined;
 			if (releaseResource(record)) { const ending = pendingEndings.get(record.id); if (ending) finalizeEnd(record, ending); refreshStatus(); }
 			else awaitCleanup(record);
-		}, 100); record.cleanupTimer.unref?.();
+		}, 100); record.runtime.cleanupTimer.unref?.();
 	}
 	async function stopResource(record: MonitorRecord, force = false): Promise<boolean> {
-		if (record.observer) await record.observer.stop(force);
-		try { if (force) (record.socket as WebSocket & { terminate?: () => void })?.terminate?.(); record.socket?.close(); } catch { /* confirmation decides success */ }
-		if (record.observationLog) await record.observationLog.close(force);
-		const deadline = Date.now() + KILL_CONFIRMATION_MS;
-		while (resourceAlive(record) && Date.now() < deadline) await new Promise<void>(resolve => setTimeout(resolve, 25));
+		if (record.runtime.observer) await record.runtime.observer.stop(force);
+		try { if (force) (record.runtime.socket as WebSocket & { terminate?: () => void })?.terminate?.(); record.runtime.socket?.close(); } catch { /* confirmation decides success */ }
+		if (record.runtime.observationLog) await record.runtime.observationLog.close(force);
+		const deadline = performance.now() + KILL_CONFIRMATION_MS;
+		while (resourceAlive(record) && performance.now() < deadline) await new Promise<void>(resolve => setTimeout(resolve, 25));
 		return !resourceAlive(record);
 	}
 	function consumeFinalBatch(record: MonitorRecord, hasNotice: boolean): { notices: string[]; outputLines: string[] } {
-		const buffered = record.bufferedLive;
-		const batch = record.finalBatch;
+		const buffered = record.runtime.bufferedLive;
+		const batch = record.runtime.finalBatch;
 		let notices: string[] = [];
 		let outputLines: string[] = [];
 		if (buffered && hasNotice && record.notify.output !== "none") {
@@ -635,15 +677,15 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 			outputLines.push(...buffered.lines);
 		}
 		if (batch && hasNotice && record.notify.output !== "none") {
-			const verdict = record.limiter.take(batch.count);
+			const verdict = record.runtime.limiter.take(batch.count);
 			if (verdict.deliver) {
 				record.eventCount += batch.count;
 				if (verdict.suppressed) notices = [suppressionNotice(verdict.suppressed)];
 				outputLines.push(...batch.lines);
 			} else record.suppressedCount += batch.count;
 		}
-		record.bufferedLive = undefined;
-		record.finalBatch = undefined;
+		record.runtime.bufferedLive = undefined;
+		record.runtime.finalBatch = undefined;
 		record.pendingLevel = undefined;
 		return { notices, outputLines };
 	}
@@ -665,12 +707,12 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		const batch = consumeFinalBatch(record, ending.notice !== undefined);
 		record.finalized = true;
 		pendingEndings.delete(record.id);
-		record.batcher?.close();
+		record.runtime.batcher?.close();
 		record.status = ending.status;
 		record.endedAt = Date.now();
-		if (record.timeoutTimer) clearTimeout(record.timeoutTimer);
-		record.timeoutTimer = undefined;
-		void record.observationLog?.close();
+		if (record.runtime.timeoutTimer) clearTimeout(record.runtime.timeoutTimer);
+		record.runtime.timeoutTimer = undefined;
+		void record.runtime.observationLog?.close();
 		if (record.mode === "completion" || ending.cause === "job") captureCompletionTails(record);
 		if (ending.notice) {
 			const payload = buildEndingPayload(record, ending.notice(), batch);
@@ -681,31 +723,48 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		refreshStatus();
 		scheduleMonitorPrune();
 	}
+	function reportStopTimeout(record: MonitorRecord, ending?: Ending): void {
+		if (record.finalized) return;
+		record.status = "stop_timeout";
+		if (!ending?.notice) return;
+		const lead = "[Observation stop unconfirmed — local observation resources are still closing. The external job was not cancelled. "
+			+ (savingReload ? "Reload did not start a replacement reader.]" : "Stop can be retried.]");
+		if (ending.cause === "job") {
+			captureCompletionTails(record);
+			const batch = consumeFinalBatch(record, true);
+			const payload = buildEndingPayload(record, ending.notice(), batch);
+			forgetSuppression(record.id);
+			deliver(record, "stop_timeout", [lead, ...payload.body], record.notify.terminal, payload.outputLines.length > 0, { notices: [lead, ...payload.notices], outputLines: payload.outputLines });
+		} else {
+			deliver(record, "stop_timeout", [lead], record.notify.terminal, false, { notices: [lead], outputLines: [] });
+		}
+		ending.notice = undefined;
+	}
 	function endMonitor(record: MonitorRecord, ending: Ending): Promise<boolean> {
 		const buffered = takePendingLive(record.id);
 		const current = pendingEndings.get(record.id);
 		if (ending.silent) {
 			if (current) current.notice = undefined;
-			record.finalBatch = undefined;
-			record.bufferedLive = undefined;
+			record.runtime.finalBatch = undefined;
+			record.runtime.bufferedLive = undefined;
 		}
-		if (record.pendingStop) return record.pendingStop;
+		if (record.runtime.pendingStop) return record.runtime.pendingStop;
 		if (!record.finalized) {
 			// A cleanup retry must not replace a validated job result with a manual-stop outcome.
 			if (!current) {
 				if (ending.flush) {
 					// Job completions carry log tails; non-job endings fold undelivered live output into the terminal card.
-					if (ending.cause !== "job" && buffered.lines.length) record.bufferedLive = buffered;
-					record.outputLines?.stdout.finish();
-					record.outputLines?.stderr.finish();
-					record.finalBatch ??= record.batcher?.drain();
+					if (ending.cause !== "job" && buffered.lines.length) record.runtime.bufferedLive = buffered;
+					record.runtime.outputLines?.stdout.finish();
+					record.runtime.outputLines?.stderr.finish();
+					record.runtime.finalBatch ??= record.runtime.batcher?.drain();
 				}
 				pendingEndings.set(record.id, ending);
 			}
 			record.status = "stopping";
-			record.batcher?.close();
-			if (record.timeoutTimer) clearTimeout(record.timeoutTimer);
-			record.timeoutTimer = undefined;
+			record.runtime.batcher?.close();
+			if (record.runtime.timeoutTimer) clearTimeout(record.runtime.timeoutTimer);
+			record.runtime.timeoutTimer = undefined;
 			refreshStatus();
 		}
 		const pending = stopResource(record).then(gone => {
@@ -713,33 +772,17 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 				releaseResource(record);
 				finalizeEnd(record, pendingEndings.get(record.id) ?? ending);
 			} else {
-				if (!record.finalized) {
-					record.status = "stop_timeout";
-					const current = pendingEndings.get(record.id);
-					if (current?.notice) {
-						const lead = "[Observation stop unconfirmed — local observation resources are still closing. The external job was not cancelled. Stop can be retried.]";
-						if (current.cause === "job") {
-							captureCompletionTails(record);
-							const batch = consumeFinalBatch(record, true);
-							const payload = buildEndingPayload(record, current.notice(), batch);
-							forgetSuppression(record.id);
-							deliver(record, "stop_timeout", [lead, ...payload.body], record.notify.terminal, payload.outputLines.length > 0, { notices: [lead, ...payload.notices], outputLines: payload.outputLines });
-						} else {
-							deliver(record, "stop_timeout", [lead], record.notify.terminal, false, { notices: [lead], outputLines: [] });
-						}
-						current.notice = undefined;
-					}
-				}
+				reportStopTimeout(record, pendingEndings.get(record.id));
 				awaitCleanup(record);
 				refreshStatus();
 			}
 			return gone;
 		}).finally(() => {
-			record.pendingStop = undefined;
+			record.runtime.pendingStop = undefined;
 			onResourceInactive(record);
 			scheduleMonitorPrune();
 		});
-		record.pendingStop = pending;
+		record.runtime.pendingStop = pending;
 		return pending;
 	}
 
@@ -752,9 +795,9 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		let finalLines: string[] = [];
 		if (!record.finalized && !pendingEndings.has(record.id)) {
 			const buffered = takePendingLive(record.id);
-			record.outputLines?.stdout.finish();
-			record.outputLines?.stderr.finish();
-			record.finalBatch ??= record.batcher?.drain();
+			record.runtime.outputLines?.stdout.finish();
+			record.runtime.outputLines?.stderr.finish();
+			record.runtime.finalBatch ??= record.runtime.batcher?.drain();
 			const tail = consumeFinalBatch(record, true).outputLines;
 			if (buffered.count) record.eventCount += buffered.count;
 			finalLines = capEventLines([...buffered.lines, ...tail], MAX_BATCH_CHARS);
@@ -765,11 +808,11 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 
 	/** Rate-limit a batch, then deliver it. */
 	function onBatch(record: MonitorRecord, lines: string[], count: number): void {
-		if (record.status !== "running") return;
+		if (disposed || record.status !== "running") return;
 		const requested = record.pendingLevel ?? record.notify.output;
 		record.pendingLevel = undefined;
 		if (record.notify.output === "none") return;
-		const verdict = record.limiter.take(count);
+		const verdict = record.runtime.limiter.take(count);
 		if (verdict.deliver) {
 			deliverOutput(record, lines, count, requested, verdict.suppressed);
 			return;
@@ -787,7 +830,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 
 	/** Exit backstop closes only observation connections, readers and copies. */
 	function killAllNow(): void {
-		for (const record of liveResources.values()) { record.observer?.closeNow(); record.observationLog?.closeNow(); try { record.socket?.close(); } catch { /* OS exit closes sockets too */ } }
+		for (const record of liveResources.values()) { record.runtime.observer?.closeNow(); record.runtime.observationLog?.closeNow(); try { record.runtime.socket?.close(); } catch { /* OS exit closes sockets too */ } }
 	}
 	let exitHookInstalled = false;
 	function installExitHook(): void {
@@ -852,20 +895,30 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		return { loopPrompt: request.canonicalPrompt ?? prompt, loopObservationGroup: request.observationGroup };
 	}
 	function createRecord(input: ArmInput, source: ObservationSource): MonitorRecord {
-		const id = generateId(); outputDir();
-		const logs: ManagedLogs = { directory: createTaskDirectory(logDirectory!, id), maxBytes: loadConfig().logMaxMiB * 1024 * 1024, truncated: false, removed: false };
+		const id = generateId();
+		const logs: ManagedLogs = { directory: createTaskDirectory(ownedLogDirectory(), id), maxBytes: loadConfig().logMaxMiB * 1024 * 1024, truncated: false, removed: false };
 		const record: MonitorRecord = { id, kind: source.kind, source, ...(source.kind === "ws" ? { wsUrl: source.url } : {}), mode: input.mode, description: input.description,
 			timeoutMs: input.persistent ? 0 : input.timeoutMs, persistent: input.persistent, createdAt: Date.now(), eventCount: 0, suppressedCount: 0, globalSuppressedCount: 0,
-			notify: parseNotify(input.notify), status: "running", loopPrompt: input.loopPrompt, loopObservationGroup: input.loopObservationGroup, logs, limiter: new RateLimiter() };
-		if (input.watches !== undefined) record.matcher = new WatchRules(input.watches);
-		record.batcher = input.mode === "events" ? new LineBatcher({ windowMs: BATCH_WINDOW_MS, onBatch: (lines, count) => onBatch(record, lines, count) }) : undefined;
-		if (input.mode === "events") record.outputLines = { stdout: new OutputLines(line => acceptObservedLine(record, line, "stdout")), stderr: new OutputLines(line => acceptObservedLine(record, line, "stderr")) };
-		monitors.set(id, record); return record;
+			notify: parseNotify(input.notify), status: "running", loopPrompt: input.loopPrompt, loopObservationGroup: input.loopObservationGroup, logs, runtime: { limiter: new RateLimiter() } };
+		if (input.watches !== undefined) record.runtime.matcher = new WatchRules(input.watches);
+		installRecord(record);
+		return record;
+	}
+	function installRecord(record: MonitorRecord, state?: ObservationCheckpoint): void {
+		if (record.mode === "events" && record.status === "running") {
+			record.runtime.batcher = new LineBatcher({ windowMs: BATCH_WINDOW_MS, onBatch: (lines, count) => onBatch(record, lines, count) });
+			if (state?.batch) record.runtime.batcher.restoreBatch(state.batch);
+			record.runtime.outputLines = {
+				stdout: new OutputLines(line => acceptObservedLine(record, line, "stdout"), state?.lines?.stdout),
+				stderr: new OutputLines(line => acceptObservedLine(record, line, "stderr"), state?.lines?.stderr),
+			};
+		}
+		monitors.set(record.id, record);
 	}
 	function acceptObservedLine(record: MonitorRecord, line: string, stream: OutputStream): void {
 		if (disposed || record.status !== "running" || record.notify.output === "none") return;
-		const match = record.matcher ? record.matcher.match(line, stream) : stream === "stdout" ? { ids: [], level: "turn" as const } : undefined; if (!match) return;
-		record.pendingLevel = strongerLevel(record.pendingLevel ?? "none", outputLevel(record.notify.output, match.level)); record.batcher?.pushEvent(stream === "stderr" ? "[stderr] " + line.trimEnd() : line.trimEnd());
+		const match = record.runtime.matcher ? record.runtime.matcher.match(line, stream) : stream === "stdout" ? { ids: [], level: "turn" as const } : undefined; if (!match) return;
+		record.pendingLevel = strongerLevel(record.pendingLevel ?? "none", outputLevel(record.notify.output, match.level)); record.runtime.batcher?.pushEvent(stream === "stderr" ? "[stderr] " + line.trimEnd() : line.trimEnd());
 	}
 	function observedPaths(record: MonitorRecord): string[] {
 		if (record.source.kind === "ws") return [];
@@ -889,9 +942,25 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		return undefined;
 	}
 	function receipt(record: MonitorRecord) { return { taskId: record.id, ...observationDetails(record) }; }
+	function jobEnding(record: MonitorRecord, job: JobSnapshot, incomplete?: string): Ending {
+		record.job = job;
+		if (incomplete && (job.stdoutPath || job.stderrPath)) record.sourceGap = true;
+		return { status: "completed", cause: "job", flush: true, notice: () => ({
+			notices: [...jobHeaderLines(record), ...(incomplete ? [incomplete] : [])],
+			tailLines: record.logs.removed ? [] : completionTailLines(record),
+		}) };
+	}
+	function expireObservation(record: MonitorRecord, job = record.runtime.observer?.validatedTerminal): Promise<boolean> {
+		return endMonitor(record, job
+			? jobEnding(record, job, "[The observation reached its deadline before the validated job's log tail could be fully read.]")
+			: { status: "timed_out", cause: "timeout", flush: true, notice: () => ({ notices: expiryNotice(record).split("\n") }) });
+	}
 	function startTimeout(record: MonitorRecord): void {
 		if (record.persistent || record.status !== "running") return;
-		record.timeoutTimer = setTimeout(() => { void endMonitor(record, { status: "timed_out", cause: "timeout", flush: true, notice: () => ({ notices: expiryNotice(record).split("\n") }) }); }, record.timeoutMs); record.timeoutTimer.unref?.();
+		const now = performance.now();
+		record.deadlineAt ??= now + record.timeoutMs;
+		record.runtime.timeoutTimer = setTimeout(() => { void expireObservation(record); }, Math.max(0, record.deadlineAt - now));
+		record.runtime.timeoutTimer.unref?.();
 	}
 	function observationWarning(record: MonitorRecord, line: string, category?: "source" | "gap"): void {
 		if (disposed) return; tasks.changed();
@@ -913,73 +982,89 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 			: `The watch is no longer observing; buffered writes may be missing from ${record.logs.directory.outputPath}.`;
 		observationWarning(record, `[Log incomplete \u2014 ${reason}. ${outcome}]`);
 	}
-	function createObservationLog(record: MonitorRecord, paths: Partial<Record<OutputStream, string>>): ObservationLog {
-		return new ObservationLog(
-			paths,
-			record.logs.maxBytes,
-			reason => onLogError(record, reason),
-			() => { record.logs.truncated = true; if (!disposed) tasks.changed(); },
-			log => { record.observationLog = log; },
-			() => onResourceInactive(record),
-		);
+	function openObservationCopy(record: MonitorRecord, paths: Partial<Record<OutputStream, string>>, resuming: boolean): void {
+		if (record.logs.removed) return;
+		try {
+			new ObservationLog(
+				paths,
+				record.logs.maxBytes,
+				reason => onLogError(record, reason),
+				() => { record.logs.truncated = true; if (!disposed) tasks.changed(); },
+				log => { record.runtime.observationLog = log; },
+				() => onResourceInactive(record),
+			);
+		} catch (error) {
+			if (!resuming) throw error;
+			record.logs.removed = true;
+			onLogError(record, "could not reopen observation copies: " + (error instanceof Error ? error.message : String(error)));
+		}
 	}
 	async function failedStart(record: MonitorRecord, error: unknown): Promise<never> {
-		record.startFailed = true;
+		record.runtime.startFailed = true;
 		const closed = await endMonitor(record, { status: "failed", cause: "error" }); discardFailedStart(record);
 		throw new Error("Could not start observation: " + (error instanceof Error ? error.message : String(error)) + (closed ? "" : "; cleanup unconfirmed for observation " + record.id + ", inspect monitor_list and retry monitor_stop"));
 	}
-	async function armObservation(input: ArmInput, source: FileSource | JobSource): Promise<MonitorRecord> {
-		const record = createRecord(input, source);
-		try {
-			record.resourceActive = true; liveResources.set(record.id, record); installExitHook();
-			const logPaths = source.kind === "file"
-				? {
-					...(source.stdout ? { stdout: record.logs.directory.outputPath } : {}),
-					...(source.stderr ? { stderr: record.logs.directory.stderrPath } : {}),
-				}
-				: { stdout: record.logs.directory.outputPath, stderr: record.logs.directory.stderrPath };
-			createObservationLog(record, logPaths);
-			record.observer = new FileObservation(source, {
-				onData(stream, data) { if (disposed || record.status !== "running") return; record.observationLog?.write(stream, data); if (record.mode === "events") record.outputLines?.[stream].push(data); },
-				onGap(stream, reason) { record.sourceGap = true; record.outputLines?.[stream].clear(); observationWarning(record, "[Observation has source gaps — " + stream + ": " + reason + ". This copy is incomplete; consult the runner's original logs. External work was not cancelled.]", "gap"); },
-				onIssue(error) { record.sourceError = error; if (error) observationWarning(record, "[Observation incomplete — " + error + "; external work was not stopped]", "source"); else if (!disposed) tasks.changed(); },
-				onJob(job) { record.job = job; if (!disposed) tasks.changed(); },
-				onComplete(job) {
-					if (disposed || record.status !== "running") return;
-					record.job = job;
-					void endMonitor(record, { status: "completed", cause: "job", flush: true, notice: () => ({ notices: jobHeaderLines(record), tailLines: completionTailLines(record) }) });
-				},
-				onInactive() { onResourceInactive(record); },
-			}, pid => { setTaskProcess(record.logs.directory, pid); });
-			await record.observer.prepare();
-			if (disposed || record.status !== "running") throw new Error("observation ended during setup"); startTimeout(record); record.observer.start(); return record;
-		} catch (error) { return failedStart(record, error); }
+	function activateResource(record: MonitorRecord): void {
+		record.runtime.resourceActive = true;
+		liveResources.set(record.id, record);
+		installExitHook();
 	}
-
-	async function armWebSocket(input: ArmInput, source: SocketSource): Promise<MonitorRecord> {
-		const record = createRecord(input, source);
-		record.resourceActive = true; liveResources.set(record.id, record); installExitHook();
-		try {
-			const log = createObservationLog(record, { stdout: record.logs.directory.outputPath });
-			const socket = source.protocols?.length ? new WebSocket(source.url, source.protocols) : new WebSocket(source.url);
-			record.socket = socket;
-			socket.addEventListener("message", (event: MessageEvent) => {
+	function attachFile(record: MonitorRecord, source: FileSource | JobSource, state?: FileObservationCheckpoint): FileObservation {
+		activateResource(record);
+		const logPaths = source.kind === "file"
+			? {
+				...(source.stdout ? { stdout: record.logs.directory.outputPath } : {}),
+				...(source.stderr ? { stderr: record.logs.directory.stderrPath } : {}),
+			}
+			: { stdout: record.logs.directory.outputPath, stderr: record.logs.directory.stderrPath };
+		openObservationCopy(record, logPaths, state !== undefined);
+		return (record.runtime.observer = new FileObservation(source, {
+			onData(stream, data) { if (disposed || record.status !== "running") return; record.runtime.observationLog?.write(stream, data); if (record.mode === "events") record.runtime.outputLines?.[stream].push(data); },
+			onGap(stream, reason) { record.sourceGap = true; record.runtime.outputLines?.[stream].clear(); observationWarning(record, "[Observation has source gaps — " + stream + ": " + reason + ". This copy is incomplete; consult the runner's original logs. External work was not cancelled.]", "gap"); },
+			onIssue(error) { record.sourceError = error; if (error) observationWarning(record, "[Observation incomplete — " + error + "; external work was not stopped]", "source"); else if (!disposed) tasks.changed(); },
+			onJob(job) { record.job = job; if (!disposed) tasks.changed(); },
+			onComplete(job) {
 				if (disposed || record.status !== "running") return;
-				const data = event.data, line = typeof data === "string" ? data : "[binary frame, " + byteLengthOf(data) + " bytes]";
-				log.write("stdout", Buffer.from(line + "\n", "utf8"));
-				if (typeof data === "string" && !data.trim()) return;
-				acceptObservedLine(record, line, "stdout");
-			});
-			socket.addEventListener("error", () => { void endMonitor(record, { status: "failed", cause: "error", flush: true, notice: () => ({ notices: ["[WebSocket observation error; the remote service was not stopped]"] }) }); });
-			socket.addEventListener("close", (event: { code: number }) => {
-				record.socketClosed = true;
-				if (disposed) { onResourceInactive(record); return; }
-				const ending = pendingEndings.get(record.id);
-				if (ending) { if (releaseResource(record)) finalizeEnd(record, ending); return; }
-				void endMonitor(record, { status: "exited", cause: "closed", flush: true, notice: () => ({ notices: ["[WebSocket closed: " + event.code + "; remote service not stopped]"] }) });
-			});
+				void endMonitor(record, jobEnding(record, job));
+			},
+			onInactive() { onResourceInactive(record); },
+		}, pid => { setTaskProcess(record.logs.directory, pid); }, state));
+	}
+	function attachWebSocket(record: MonitorRecord, source: SocketSource, resuming = false): void {
+		activateResource(record);
+		openObservationCopy(record, { stdout: record.logs.directory.outputPath }, resuming);
+		const socket = source.protocols?.length ? new WebSocket(source.url, source.protocols) : new WebSocket(source.url);
+		record.runtime.socket = socket;
+		socket.addEventListener("message", (event: MessageEvent) => {
+			if (disposed || record.status !== "running") return;
+			const data = event.data, line = typeof data === "string" ? data : "[binary frame, " + byteLengthOf(data) + " bytes]";
+			record.runtime.observationLog?.write("stdout", Buffer.from(line + "\n", "utf8"));
+			if (typeof data === "string" && !data.trim()) return;
+			acceptObservedLine(record, line, "stdout");
+		});
+		socket.addEventListener("error", () => {
+			if (disposed) return;
+			void endMonitor(record, { status: "failed", cause: "error", flush: true, notice: () => ({ notices: ["[WebSocket observation error; the remote service was not stopped]"] }) });
+		});
+		socket.addEventListener("close", (event: { code: number }) => {
+			record.runtime.socketClosed = true;
+			if (disposed) { onResourceInactive(record); return; }
+			const ending = pendingEndings.get(record.id);
+			if (ending) { if (releaseResource(record)) finalizeEnd(record, ending); return; }
+			void endMonitor(record, { status: "exited", cause: "closed", flush: true, notice: () => ({ notices: ["[WebSocket closed: " + event.code + "; remote service not stopped]"] }) });
+		});
+	}
+	async function armObservation(input: ArmInput, source: ObservationSource): Promise<MonitorRecord> {
+		const record = createRecord(input, source);
+		try {
+			if (source.kind === "ws") attachWebSocket(record, source);
+			else await attachFile(record, source).prepare();
+			if (disposed || record.status !== "running") throw new Error("observation ended during setup");
+			record.armed = true;
+			startTimeout(record);
+			record.runtime.observer?.start();
+			return record;
 		} catch (error) { return failedStart(record, error); }
-		startTimeout(record); return record;
 	}
 
 	// ---------------------------------------------------------------- tools
@@ -1001,11 +1086,11 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 				const record = monitors.get(params.id); if (!record || record.status !== "running") throw new Error("update target is not a running observation; no work was started");
 				if (params.watches !== undefined && record.mode !== "events") throw new Error("watches require mode=events");
 				if (params.watches !== undefined) validateWatches(params.watches);
-				const policy = parseNotify(params.notify, record.notify), before = { watches: record.matcher?.snapshot(), notify: { ...record.notify } };
+				const policy = parseNotify(params.notify, record.notify), before = { watches: record.runtime.matcher?.snapshot(), notify: { ...record.notify } };
 				const oldRules = JSON.stringify(before.watches);
-				if (params.watches !== undefined) { record.matcher ??= new WatchRules([]); record.matcher.update(params.watches); }
-				const rulesChanged = oldRules !== JSON.stringify(record.matcher?.snapshot()), outputChanged = policy.output !== record.notify.output; record.notify = policy;
-				if (rulesChanged || outputChanged) { takePendingLive(record.id); record.batcher?.discard(); record.outputLines?.stdout.clear(); record.outputLines?.stderr.clear(); record.pendingLevel = undefined; forgetSuppression(record.id); }
+				if (params.watches !== undefined) { record.runtime.matcher ??= new WatchRules([]); record.runtime.matcher.update(params.watches); }
+				const rulesChanged = oldRules !== JSON.stringify(record.runtime.matcher?.snapshot()), outputChanged = policy.output !== record.notify.output; record.notify = policy;
+				if (rulesChanged || outputChanged) { takePendingLive(record.id); record.runtime.batcher?.discard(); record.runtime.outputLines?.stdout.clear(); record.runtime.outputLines?.stderr.clear(); record.pendingLevel = undefined; forgetSuppression(record.id); }
 				tasks.changed(); const value = { ...receipt(record), updated: true };
 				return { content: [{ type: "text" as const, text: updateReceipt(snapshotMonitor(record), before, loadConfig().alwaysWake) }], details: value, structuredContent: value };
 			}
@@ -1019,7 +1104,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 			const { defaultMs, maxMs } = MONITOR_TIMEOUTS[source.kind === "job" ? "completion" : "events"], timeoutMs = params.timeout_ms ?? defaultMs;
 			if (!Number.isFinite(timeoutMs) || timeoutMs < MIN_TIMEOUT_MS || timeoutMs > maxMs) throw new Error("timeout_ms is outside this observation mode's supported range");
 			const input: ArmInput = { description: params.description, mode, timeoutMs, persistent, notify: params.notify, watches: params.watches, ...resolveLoopBinding(params.loopPrompt) };
-			const record = source.kind === "ws" ? await armWebSocket(input, source) : await armObservation(input, source); refreshStatus(); const value = receipt(record);
+			const record = await armObservation(input, source); refreshStatus(); const value = receipt(record);
 			const overlap = findOverlappingMonitor(record);
 			const overlapNote = overlap
 				? `\nNote: active monitor #${overlap.id} (${overlap.mode}) already observes this target; prefer one job mode=events monitor (and action=update) or monitor_stop redundant observers.`
@@ -1136,8 +1221,108 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		scheduleArtifactSweep();
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
+	function checkpointRecord(record: MonitorRecord, batch?: ReturnType<LineBatcher["drain"]>): ObservationCheckpoint {
+		const { runtime: { observer, outputLines, limiter, matcher }, ...data } = record;
+		return {
+			data, limiter: limiter.checkpoint(), watches: matcher?.snapshot(), batch,
+			...(record.status === "running" ? {
+				file: observer?.checkpoint(),
+				lines: outputLines && { stdout: outputLines.stdout.checkpoint(), stderr: outputLines.stderr.checkpoint() },
+			} : {}),
+		};
+	}
+	function restoreState(state: MonitorHandoff, ctx: ExtensionContext): void {
+		logDirectory = state.root;
+		outputBudget.restore(state.budget);
+		for (const [id, count] of state.suppressed) globallySuppressed.set(id, count);
+		for (const saved of state.records) {
+			const record: MonitorRecord = { ...saved.data, runtime: {
+				limiter: new RateLimiter({}, saved.limiter), matcher: saved.watches && WatchRules.restore(saved.watches),
+			} };
+			installRecord(record, saved);
+		}
+		for (const [id, message] of state.completions) completions.enqueue(id, message, false);
+		pendingLive.push(...state.live);
+		if (state.unconfirmed.length) notify(ctx, "Monitor reload did not reopen observations with unconfirmed cleanup: " + state.unconfirmed.join(", ") + ". External work was not cancelled.", "warning");
+		refreshStatus();
+		updateLiveFallback();
+		afterReload(ctx.sessionManager, () => activateRestored(state, ctx));
+	}
+	function resumeObservation(record: MonitorRecord, state: FileObservationCheckpoint | undefined): void {
+		if (!record.logs.removed) {
+			try { assertTaskWritable(record.logs.directory); }
+			catch (error) {
+				record.logs.removed = true;
+				onLogError(record, error instanceof Error ? error.message : String(error));
+			}
+		}
+		// The observation clock is monotonic in this process. A validated
+		// result can be sent even if the deadline prevents further reads.
+		if (record.deadlineAt !== undefined && record.deadlineAt <= performance.now()) {
+			void expireObservation(record, state?.terminal);
+			return;
+		}
+		try {
+			if (record.source.kind === "ws") {
+				attachWebSocket(record, record.source, true);
+				record.sourceGap = true;
+				observationWarning(record, "[Observation has source gaps — WebSocket reconnected after reload; frames sent while disconnected cannot be replayed by Monitor.]", "gap");
+			} else {
+				if (!state) throw new Error("missing file reader checkpoint");
+				attachFile(record, record.source, state);
+			}
+			startTimeout(record);
+			record.runtime.observer?.start();
+		} catch (error) {
+			const failure = "[Observation could not resume after reload — " + (error instanceof Error ? error.message : String(error)) + ". External work was not cancelled.]";
+			void endMonitor(record, state?.terminal ? jobEnding(record, state.terminal, failure)
+				: { status: "failed", cause: "error", flush: true, notice: () => ({ notices: [failure] }) });
+		}
+	}
+
+	function activateRestored(state: MonitorHandoff, ctx: ExtensionContext): void {
+		if (disposed) return;
+		activatingReload = true;
+		try {
+			// All extensions have started. A missing/retired owner cannot lend
+			// its group to a restored source or to a pending terminal wakeup.
+			const owners = new Map<string, boolean>();
+			const orphaned = (id: string | null | undefined): boolean => {
+				if (!id) return false;
+				let active = owners.get(id);
+				if (active === undefined) {
+					active = hasObservationOwner(pi, ctx.sessionManager, id);
+					owners.set(id, active);
+				}
+				return !active;
+			};
+			for (const [id, message] of state.completions) {
+				const details = message.details as { loopObservationGroup?: string | null } | undefined;
+				if (orphaned(details?.loopObservationGroup)) completions.delete(id);
+			}
+			for (const { data, file } of state.records) {
+				const record = monitors.get(data.id);
+				if (record?.status !== "running") continue;
+				if (orphaned(record.loopObservationGroup)) {
+					forgetSuppression(record.id);
+					void endMonitor(record, { status: "stopped", cause: "stopped", silent: true });
+					notify(ctx, "Monitor " + record.id + " was not reopened: its Loop is no longer active.", "info");
+				} else resumeObservation(record, file);
+			}
+		} finally { activatingReload = false; }
+		resumeTimer = setImmediate(() => {
+			resumeTimer = undefined;
+			if (isHostIdle()) flushPending(true);
+			scheduleSummary();
+			scheduleMonitorPrune();
+		});
+		resumeTimer.unref?.();
+	}
+
+	pi.on("session_start", (event, ctx) => {
 		lastCtx = ctx;
+		session = ctx.sessionManager;
+		trackReloads(session);
 		// The card says "click to show more" only where Pi actually delivers mouse
 		// events: fullscreen. An empty widget is the native way to reach the TUI.
 		if (ctx.mode === "tui" && ctx.hasUI && typeof ctx.ui.setWidget === "function") {
@@ -1148,66 +1333,105 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		}
 		// Another process may have edited the Monitor settings file.
 		invalidateConfig();
+		if (event.reason === "reload") {
+			const state = reloadHandoff.take(ctx.sessionManager);
+			if (state) restoreState(state, ctx);
+		} else reloadHandoff.clear(ctx.sessionManager);
 		startArtifactMaintenance();
 		sweepArtifacts();
 	});
 
 	// --------------------------------------------------------------- lifecycle
 
-	pi.on("session_shutdown", async () => {
-		releaseNotificationHover();
-		// Set first: the processes killed below exit after Pi has invalidated
-		// this extension's API, and their callbacks must not touch it.
+	pi.on("session_shutdown", async (event, ctx) => {
+		if (disposed) return;
+		const reload = event.reason === "reload";
+		// Set first: later I/O never sends through the old runtime's API.
 		disposed = true;
+		savingReload = reload;
+		if (resumeTimer) clearImmediate(resumeTimer);
+		resumeTimer = undefined;
+		releaseNotificationHover();
 		unsubscribeLoopStopped?.();
 		unsubscribeObservationAdoption?.();
 		unsubscribeCapability?.();
 		unsubscribeConfig?.();
-		completions.dispose();
-		pendingLive.length = 0;
+		if (!reload) {
+			completions.dispose();
+			pendingLive.length = 0;
+			reloadHandoff.clear(ctx.sessionManager);
+		}
 		updateLiveFallback();
 		if (artifactInterval) clearInterval(artifactInterval);
 		if (artifactSweepTimer) clearTimeout(artifactSweepTimer);
-		artifactInterval = undefined;
-		artifactSweepTimer = undefined;
-		// Close an open task overlay before the context and logs go away.
-		tasks.close();
-		// Kill synchronously before any await: explicit process.exit can bypass future timers.
-		killAllNow();
-		// Disarm already-released records and outstanding cleanup polls. Late
-		// reader/log close events release retained ownership without rearming
-		// timers or using this disposed runtime's Pi API.
-		for (const record of monitors.values()) {
-			if (record.cleanupTimer) clearTimeout(record.cleanupTimer);
-			record.cleanupTimer = undefined;
-			if (liveResources.has(record.id)) continue;
-			if (record.timeoutTimer) clearTimeout(record.timeoutTimer);
-			record.timeoutTimer = undefined;
-			record.batcher?.close();
-		}
-		await Promise.all([...liveResources.values()].map(async (record) => {
-			const pending = pendingEndings.get(record.id);
-			if (pending) pending.notice = undefined;
-			await stopResource(record, true);
-			if (!releaseResource(record)) awaitCleanup(record);
-			finalizeEnd(record, { status: "stopped", cause: "stopped", silent: true });
-		}));
-		if (!liveResources.size) removeExitHook();
-		globallySuppressed.clear();
 		if (summaryTimer) clearTimeout(summaryTimer);
-		summaryTimer = undefined;
-		// An unconfirmed resource keeps its open owner marker: never reclaim a
-		// directory merely because this runtime tried, but failed, to stop work.
-		if (!liveResources.size) logDirectory?.close();
-		monitors.clear();
-		// Pi clears extension statuses when it unloads, but a reload should not
-		// leave a stale count behind until then.
-		if (lastStatusText !== undefined) {
-			lastStatusText = undefined;
-			try {
-				lastCtx?.ui?.setStatus?.(STATUS_KEY, undefined);
-			} catch {
-				// the context may already be invalid
+		artifactInterval = artifactSweepTimer = summaryTimer = undefined;
+		tasks.close();
+
+		// Retain the copy directory independently of old I/O callbacks. They
+		// still own their own lease until all resources have actually closed.
+		let retained = reload ? logDirectory?.retain() : undefined;
+		const batches = new Map<string, { lines: string[]; count: number }>();
+		for (const record of monitors.values()) {
+			if (record.runtime.cleanupTimer) clearTimeout(record.runtime.cleanupTimer);
+			if (record.runtime.timeoutTimer) clearTimeout(record.runtime.timeoutTimer);
+			record.runtime.cleanupTimer = record.runtime.timeoutTimer = undefined;
+			if (reload && record.armed && record.status === "running") {
+				const batch = record.runtime.batcher?.drain();
+				if (batch) batches.set(record.id, batch);
+			}
+			record.runtime.batcher?.close();
+		}
+		// A true exit must disarm resources synchronously. Hot reload instead
+		// flushes already-read bytes before reopening a copy at the saved cursor.
+		if (!reload) killAllNow();
+		const unconfirmed: string[] = [];
+		try {
+			await Promise.all([...liveResources.values()].map(async (record) => {
+				const pending = pendingEndings.get(record.id);
+				if (pending && !reload) pending.notice = undefined;
+				if (reload && record.runtime.pendingStop) await record.runtime.pendingStop;
+				else await stopResource(record, !reload);
+				const released = releaseResource(record);
+				if (reload) {
+					if (released && record.status === "running" && record.armed) return;
+					if (released && pending) { finalizeEnd(record, pending); return; }
+					if (!released) {
+						unconfirmed.push(record.id);
+						const job = record.runtime.observer?.validatedTerminal;
+						reportStopTimeout(record, pending ?? (job && jobEnding(record, job, "[The old reader could not close in time to continue the log drain after reload.]")));
+					}
+				}
+				finalizeEnd(record, { status: "stopped", cause: "stopped", silent: true });
+			}));
+			if (reload) {
+				const records = [...monitors.values()].filter(record => record.armed && !record.runtime.resourceActive && !record.runtime.startFailed)
+					.map(record => checkpointRecord(record, batches.get(record.id)));
+				const active = new Set(records.filter(record => record.data.status === "running").map(record => record.data.id));
+				const terminal = completions.takePending();
+				if (records.length || terminal.length || unconfirmed.length) {
+					const root = records.length ? retained : undefined;
+					reloadHandoff.save(ctx.sessionManager, {
+						root, records, completions: terminal, unconfirmed,
+						live: pendingLive.filter(item => !item.monitorId || active.has(item.monitorId)),
+						budget: outputBudget.checkpoint(), suppressed: [...globallySuppressed].filter(([id]) => active.has(id)),
+					}, root?.close);
+					if (root) retained = undefined; // the handoff owns this lease now
+				}
+			}
+		} finally {
+			retained?.close();
+			savingReload = false;
+			completions.dispose();
+			pendingLive.length = 0;
+			globallySuppressed.clear();
+			// Keep the old lease/backstop if its cleanup is still unconfirmed.
+			if (!liveResources.size) { removeExitHook(); logDirectory?.close(); }
+			monitors.clear();
+			if (lastStatusText !== undefined) {
+				lastStatusText = undefined;
+				try { lastCtx?.ui?.setStatus?.(STATUS_KEY, undefined); }
+				catch { /* the context may already be invalid */ }
 			}
 		}
 	});

@@ -415,7 +415,7 @@ test("a stopped loop discards its unsent completion instead of resurrecting the 
 	assert.equal(h.starts.length, 0);
 });
 
-test("shutdown drops pending wakeups and later stale settlement is a no-op", async t => {
+test("the old runtime does not deliver pending wakes after reload shutdown", async t => {
 	const h = harness(t);
 	await finished(h);
 	await h.emit("session_shutdown", { reason: "reload" });

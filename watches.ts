@@ -45,6 +45,11 @@ export class WatchRules {
 		});
 	}
 	snapshot(): WatchState[] { return this.rules.map((rule) => ({ ...rule })); }
+	static restore(state: WatchState[]): WatchRules {
+		const rules = new WatchRules([]);
+		rules.rules = state.map(rule => ({ ...rule }));
+		return rules;
+	}
 	hasRules(): boolean { return this.rules.some((rule) => !rule.once || !rule.fired); }
 	match(line: string, stream: OutputStream): { ids: string[]; level: TerminalLevel } | undefined {
 		const ids: string[] = [];
@@ -59,11 +64,18 @@ export class WatchRules {
 	}
 }
 
+export type OutputLineCheckpoint = { decoder: StringDecoder; buffer: string };
+
 /** Separate decoders per stream: match complete raw lines before display clipping. */
 export class OutputLines {
-	private decoder = new StringDecoder("utf8");
-	private buffer = "";
-	constructor(private readonly accept: (line: string) => void) {}
+	private decoder: StringDecoder;
+	private buffer: string;
+	constructor(private readonly accept: (line: string) => void, state?: OutputLineCheckpoint) {
+		this.decoder = state?.decoder ?? new StringDecoder("utf8");
+		this.buffer = state?.buffer ?? "";
+	}
+	/** The native decoder carries at most one incomplete UTF-8 character. */
+	checkpoint(): OutputLineCheckpoint { return { decoder: this.decoder, buffer: this.buffer }; }
 	push(chunk: Buffer): void {
 		this.buffer += this.decoder.write(chunk);
 		let newline;

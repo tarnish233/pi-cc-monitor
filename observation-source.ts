@@ -75,8 +75,22 @@ interface StreamState {
 	unavailable?: boolean;
 	pending?: boolean;
 	finalEnd?: number;
+	/** A failed terminal stream is represented in the report, not retried. */
+	finalError?: string;
 }
 interface DrainBudget { reads: number; bytes: number; startedAt: number }
+type StreamStates = Partial<Record<OutputStream, StreamState>>;
+type StreamOutput = Pick<ObservationCallbacks, "onData" | "onGap">;
+type StreamFailure = { name: OutputStream; error: unknown };
+export interface FileObservationCheckpoint {
+	streams: StreamStates;
+	job?: ResolvedJob;
+	lastIssue?: string;
+	lastJob?: string;
+	lastStatus?: JobStatus;
+	/** An already validated writer report, independent of optional log draining. */
+	terminal?: JobSnapshot;
+}
 function cursorAt(slice: FileSlice, skipExisting = false): Cursor {
 	// Keep the window before the new offset, not only this read's data. Short
 	// appends must retain (and grow from) the verified prefix of the old guard.
@@ -84,6 +98,8 @@ function cursorAt(slice: FileSlice, skipExisting = false): Cursor {
 	const anchor = Buffer.from(bytes.subarray(Math.max(0, bytes.length - 64)));
 	return { identity: slice.identity, offset: skipExisting ? slice.size : slice.offset + slice.data.length, anchor };
 }
+function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+
 /** No signal is ever sent to a business job. Only this reader/timer can be stopped. */
 export class FileObservation {
 	private closed = false;
@@ -92,18 +108,32 @@ export class FileObservation {
 	private tickPromise?: Promise<void>;
 	private reader: SourceReader;
 	private job?: ResolvedJob;
-	private streams: Partial<Record<OutputStream, StreamState>> = {};
+	private streams: StreamStates = {};
 	private lastIssue?: string;
 	private lastJob?: string;
 	private lastStatus?: JobStatus;
-	private terminalReading = false;
+	private terminal?: JobSnapshot;
 	private terminalSeen = false;
-	constructor(readonly source: FileSource | JobSource, private readonly callbacks: ObservationCallbacks, onPid?: (pid: number | null) => void) {
+	constructor(readonly source: FileSource | JobSource, private readonly callbacks: ObservationCallbacks, onPid?: (pid: number | null) => void, state?: FileObservationCheckpoint) {
+		if (state) {
+			this.streams = state.streams;
+			this.job = state.job;
+			this.lastIssue = state.lastIssue;
+			this.lastJob = state.lastJob;
+			this.lastStatus = state.lastStatus;
+			this.terminal = state.terminal;
+		}
 		this.reader = source.host ? new SshSourceReader(source.host, pid => {
 			onPid?.(pid);
 			if (pid === null) this.notifyInactive();
 		}) : new LocalSourceReader();
 	}
+	/** Capture only after stop confirms that no pending read can change a cursor. */
+	checkpoint(): FileObservationCheckpoint {
+		const { streams, job, lastIssue, lastJob, lastStatus, terminal } = this;
+		return { streams, job, lastIssue, lastJob, lastStatus, terminal };
+	}
+	get validatedTerminal(): JobSnapshot | undefined { return this.terminal; }
 	get pid(): number | undefined { return this.reader.pid; }
 	get active(): boolean { return !this.closed || this.tickPromise !== undefined || this.reader.active; }
 	/** Both source kinds name their streams stdout/stderr; a job manifest adds paths. */
@@ -157,7 +187,7 @@ export class FileObservation {
 	private finished(): void {
 		this.tickPromise = undefined;
 		this.notifyInactive();
-		if (!this.closed && !this.terminalSeen) this.schedule(Object.values(this.streams).some(state => state?.pending) ? DRAIN_REARM_MS : this.source.host ? 1000 : 250);
+		if (!this.closed && !this.terminalSeen) this.schedule(this.terminal || Object.values(this.streams).some(state => state?.pending) ? DRAIN_REARM_MS : this.source.host ? 1000 : 250);
 	}
 	private notifyInactive(): void {
 		if (!this.closed || this.active || this.inactiveNotified) return;
@@ -182,8 +212,7 @@ export class FileObservation {
 		budget.bytes += slice.data.length;
 		return slice;
 	}
-	private async stream(name: OutputStream, file: string, budget: DrainBudget, final = false): Promise<void> {
-		const state = this.streams[name] ??= { position: this.source.from === "now" ? "skip" : "tail" };
+	private async stream(name: OutputStream, file: string, budget: DrainBudget, state: StreamState, output: StreamOutput, final: boolean): Promise<void> {
 		state.pending = false;
 		try {
 			while (!this.closed) {
@@ -209,16 +238,16 @@ export class FileObservation {
 				const limit = final ? state.finalEnd ?? slice.size : slice.size;
 				const lag = cursor && limit - cursor.offset > MAX_CATCHUP_BYTES;
 				if (reset || lag) {
-					this.callbacks.onGap(name, reset ? "source was replaced, truncated or temporarily unavailable; resumed from its retained tail" : "source backlog exceeded the 8 MiB catch-up limit; resumed from its retained tail");
+					output.onGap(name, reset ? "source was replaced, truncated or temporarily unavailable; resumed from its retained tail" : "source backlog exceeded the 8 MiB catch-up limit; resumed from its retained tail");
 					state.position = "tail";
 					if (reset) state.finalEnd = undefined;
 					else if (final) state.finalEnd ??= slice.size;
 					// Save the relocation before yielding. Its next read must not use the old cursor.
 					continue;
 				}
-				if (!cursor && !relocating && slice.offset > 0) this.callbacks.onGap(name, "only the latest 64 KiB was replayed; older source bytes remain outside this observation copy");
+				if (!cursor && !relocating && slice.offset > 0) output.onGap(name, "only the latest 64 KiB was replayed; older source bytes remain outside this observation copy");
 				if (final) state.finalEnd ??= slice.size;
-				if (slice.data.length) this.callbacks.onData(name, slice.data);
+				if (slice.data.length) output.onData(name, slice.data);
 				state.cursor = cursorAt(slice);
 				state.position = "follow";
 				state.unavailable = false;
@@ -234,48 +263,105 @@ export class FileObservation {
 			throw error;
 		}
 	}
-	private async tick(): Promise<void> {
-		if (this.closed) return;
-		const errors: string[] = [];
-		const streamFailures: Array<{ name: OutputStream; error: unknown }> = [];
-		const failedStreams = new Set<OutputStream>();
-		const streams = this.paths();
-		const budgets: Partial<Record<OutputStream, DrainBudget>> = {};
+	private async readStreams(states: StreamStates, output: StreamOutput, final: boolean): Promise<StreamFailure[]> {
+		const failures: StreamFailure[] = [];
+		const paths = this.paths();
 		for (const name of ["stdout", "stderr"] as const) {
-			const file = streams[name]; if (!file || this.closed) continue;
-			const budget = budgets[name] = { reads: 0, bytes: 0, startedAt: performance.now() };
-			try { await this.stream(name, file, budget, this.terminalReading); } catch (error) { failedStreams.add(name); streamFailures.push({ name, error }); }
+			const file = paths[name];
+			if (!file || this.closed) continue;
+			const state = states[name] ??= { position: this.source.from === "now" ? "skip" : "tail" };
+			if (final && state.finalError !== undefined) { failures.push({ name, error: state.finalError }); continue; }
+			const budget = { reads: 0, bytes: 0, startedAt: performance.now() };
+			try { await this.stream(name, file, budget, state, output, final); }
+			catch (error) { failures.push({ name, error }); }
 		}
-		let terminal: JobSnapshot | undefined;
-		if (this.job && !this.closed) {
+		return failures;
+	}
+	private async verifyManifest(job: ResolvedJob): Promise<void> {
+		const current = parseJobManifest(await this.metadata(job.manifestPath), job.manifestPath, job.host);
+		if (JSON.stringify(current) !== JSON.stringify(job)) throw new Error("job manifest changed; refusing to adopt a different run or source");
+	}
+	private complete(): void {
+		if (!this.terminal || this.closed || this.terminalSeen) return;
+		this.terminalSeen = true;
+		this.callbacks.onComplete(this.terminal);
+	}
+	private manifestFailure(job: ResolvedJob, error: unknown): void {
+		if (this.closed) return;
+		for (const state of Object.values(this.streams)) if (state) state.pending = false;
+		const reason = errorText(error);
+		if (!this.terminal) this.reportJob(jobSnapshot(job, undefined, reason));
+		else if (job.stdout || job.stderr) {
+			this.callbacks.onGap(job.stdout ? "stdout" : "stderr", "the remaining log could not be verified against the original job manifest");
+		}
+		this.issue("job status: " + reason);
+		// Keep a previously validated report, but do not attach unverified bytes.
+		this.complete();
+	}
+	private async tick(): Promise<void> {
+		if (this.closed || this.terminalSeen) return;
+		const job = this.job;
+		if (!job) {
+			const failures = await this.readStreams(this.streams, this.callbacks, false);
+			this.issue(failures.map(({ name, error }) => name + ": " + errorText(error)).join("; ") || undefined);
+			return;
+		}
+		try { await this.verifyManifest(job); }
+		catch (error) { this.manifestFailure(job, error); return; }
+		if (this.closed) return;
+
+		// Keep at most this tick's bounded bytes/guards private until the
+		// manifest is checked again. If it changed, neither the old cursor
+		// nor the old run's log copy or output events have been touched.
+		const draft: StreamStates = {};
+		for (const name of ["stdout", "stderr"] as const) if (this.streams[name]) draft[name] = { ...this.streams[name] };
+		const output: Array<() => void> = [];
+		const draining = this.terminal !== undefined;
+		const failures = await this.readStreams(draft, {
+			onData: (name, data) => { output.push(() => this.callbacks.onData(name, data)); },
+			onGap: (name, reason) => { output.push(() => this.callbacks.onGap(name, reason)); },
+		}, draining);
+		if (this.closed) return;
+		let status: JobStatus | undefined, statusError: string | undefined;
+		if (!draining) {
 			try {
-				const current = parseJobManifest(await this.metadata(this.job.manifestPath), this.job.manifestPath, this.job.host);
-				if (JSON.stringify(current) !== JSON.stringify(this.job)) throw new Error("job manifest changed; refusing to adopt a different run or source");
-				const status = parseJobStatus(await this.metadata(this.job.status), this.job);
-				if (this.lastStatus && status.updatedAt < this.lastStatus.updatedAt) throw new Error("stale job status predates the last valid report for this run");
-				this.lastStatus = status;
-				const snapshot = jobSnapshot(this.job, status); this.reportJob(snapshot);
-				if (isTerminal(status.state)) terminal = snapshot;
-			} catch (error) { const reason = error instanceof Error ? error.message : String(error); errors.push("job status: " + reason); this.reportJob(jobSnapshot(this.job, undefined, reason)); }
+				const candidate = parseJobStatus(await this.metadata(job.status), job);
+				if (this.lastStatus && candidate.updatedAt < this.lastStatus.updatedAt) throw new Error("stale job status predates the last valid report for this run");
+				status = candidate;
+			} catch (error) { statusError = errorText(error); }
 		}
-		for (const { name, error } of streamFailures) {
-			if (!terminal && (error as NodeJS.ErrnoException)?.code === "ENOENT" && this.lastStatus?.state === "queued") {
-				if (this.streams[name]) this.streams[name]!.unavailable = false;
-				continue;
+		const final = status !== undefined && isTerminal(status.state);
+		if (this.closed) return;
+		if (output.length || final || draining) {
+			try { await this.verifyManifest(job); }
+			catch (error) { this.manifestFailure(job, error); return; }
+			if (this.closed) return;
+		}
+		this.streams = draft;
+		if (status) {
+			this.lastStatus = status;
+			const snapshot = jobSnapshot(job, status);
+			if (final) this.terminal = snapshot;
+			this.reportJob(snapshot);
+		} else if (statusError) this.reportJob(jobSnapshot(job, undefined, statusError));
+		for (const emit of output) emit();
+
+		const errors: string[] = [];
+		for (const { name, error } of failures) {
+			const state = draft[name]!;
+			if (!this.terminal && (error as NodeJS.ErrnoException)?.code === "ENOENT" && this.lastStatus?.state === "queued") {
+				state.unavailable = false;
+			} else {
+				const reason = errorText(error);
+				if (this.terminal) state.finalError = reason;
+				errors.push(name + ": " + reason);
 			}
-			errors.unshift(name + ": " + (error instanceof Error ? error.message : String(error)));
 		}
-		this.terminalReading = terminal !== undefined;
-		if (terminal) {
-			for (const name of ["stdout", "stderr"] as const) {
-				const file = this.job?.[name]; if (!file || this.closed || failedStreams.has(name)) continue;
-				try { await this.stream(name, file, budgets[name]!, true); } catch (error) { errors.push(name + ": " + (error instanceof Error ? error.message : String(error))); }
-			}
-		} else for (const state of Object.values(this.streams)) if (state) state.finalEnd = undefined;
-		this.issue(errors.length ? errors.join("; ") : undefined);
-		if (terminal && !this.closed && !this.terminalSeen && !Object.values(this.streams).some(state => state?.pending)) {
-			this.terminalSeen = true; this.callbacks.onComplete(terminal);
-		}
+		if (statusError) errors.push("job status: " + statusError);
+		this.issue(errors.join("; ") || undefined);
+		// Once pinned, give the independently verified result one bounded
+		// final pass (or more if still pending) to drain the original tail.
+		if (draining && !Object.values(draft).some(state => state?.pending)) this.complete();
 	}
 	closeNow(): void {
 		this.closed = true;

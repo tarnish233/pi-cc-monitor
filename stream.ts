@@ -131,6 +131,14 @@ export class LineBatcher {
 		return count ? { lines: capEventLines(pending, this.options.maxBatchChars ?? MAX_BATCH_CHARS), count } : undefined;
 	}
 
+	/** Restore a drained event batch from the same observation after reload. */
+	restoreBatch(batch: { lines: string[]; count: number }): void {
+		this.pending = batch.lines;
+		this.pendingCount = batch.count;
+		this.pendingChars = batch.lines.join("\n").length;
+		this.schedule();
+	}
+
 	/** An explicit policy update discards unpublished old output, not the raw log. */
 	discard(): void {
 		this.clearTimer();
@@ -203,6 +211,11 @@ export interface RateLimiterOptions {
 	now?: () => number;
 }
 
+export interface RateLimiterCheckpoint {
+	tokens: number; refilledAt: number; pending: number;
+	suppressionStart?: number; lastSuppressedAt?: number;
+}
+
 export type RateVerdict =
 	| { deliver: true; suppressed: number }
 	| { deliver: false; flood: boolean; suppressedForMs: number };
@@ -222,9 +235,17 @@ export class RateLimiter {
 	private suppressionStart: number | undefined;
 	private lastSuppressedAt: number | undefined;
 
-	constructor(private readonly options: RateLimiterOptions = {}) {
-		this.tokens = options.capacity ?? BUCKET_CAPACITY;
-		this.refilledAt = this.now();
+	constructor(private readonly options: RateLimiterOptions = {}, state?: RateLimiterCheckpoint) {
+		this.tokens = state?.tokens ?? options.capacity ?? BUCKET_CAPACITY;
+		this.refilledAt = state?.refilledAt ?? this.now();
+		this.pending = state?.pending ?? 0;
+		this.suppressionStart = state?.suppressionStart;
+		this.lastSuppressedAt = state?.lastSuppressedAt;
+	}
+
+	checkpoint(): RateLimiterCheckpoint {
+		const { tokens, refilledAt, pending, suppressionStart, lastSuppressedAt } = this;
+		return { tokens, refilledAt, pending, suppressionStart, lastSuppressedAt };
 	}
 
 	/** Ask to deliver a batch of `count` events. */

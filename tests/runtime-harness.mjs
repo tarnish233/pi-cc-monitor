@@ -24,8 +24,9 @@ export function bindFixtureLoop(pi) {
     request.observationGroup = fixtureGroup(request.prompt);
   });
 }
-export function createHarness({ idle = true, loop = false, send } = {}) {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'monitor-contract-'));
+export function createHarness({ idle = true, loop = false, send,
+  cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'monitor-contract-')), sessionManager = { getEntries: () => [] },
+} = {}) {
   const tools = new Map(), handlers = new Map(), bus = new Map(), sent = [], statuses = [];
   const pi = {
     registerTool(t) { tools.set(t.name, t); },
@@ -41,7 +42,7 @@ export function createHarness({ idle = true, loop = false, send } = {}) {
   };
   const ctx = { cwd, hasUI: false, mode: 'print', isIdle: () => idle,
     ui: { notify() {}, setStatus(key, value) { statuses.push({ key, value }); } },
-    sessionManager: { getEntries: () => [] }, hasPendingMessages: () => false };
+    sessionManager, hasPendingMessages: () => false };
   if (loop) bindFixtureLoop(pi);
   factory(pi);
   return { pi, ctx, tools, handlers, sent, statuses, cwd,

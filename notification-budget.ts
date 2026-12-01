@@ -5,6 +5,7 @@ export type NotifyPolicy = { output: OutputLevel; terminal: TerminalLevel };
 export const DEFAULT_NOTIFY: Readonly<NotifyPolicy> = { output: "turn", terminal: "turn" };
 export const OUTPUT_WINDOW_MS = 60_000;
 export const OUTPUT_WINDOW_CAPACITY = 20;
+export type OutputBudgetCheckpoint = { start: number; used: number };
 
 /** Output policy is a ceiling: individual watches may lower, never bypass, it. */
 export function outputLevel(policy: OutputLevel, requested: OutputLevel = policy): OutputLevel {
@@ -24,6 +25,9 @@ export class OutputBudget {
 		this.now = options.now ?? Date.now;
 		this.start = this.now();
 	}
+	checkpoint(): OutputBudgetCheckpoint { return { start: this.start, used: this.used }; }
+	restore(state: OutputBudgetCheckpoint): void { this.start = state.start; this.used = state.used; }
+
 	private refresh(): void {
 		const now = this.now();
 		if (now < this.start || now - this.start >= (this.options.windowMs ?? OUTPUT_WINDOW_MS)) {

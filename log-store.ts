@@ -35,12 +35,15 @@ interface OwnerMetadata {
 export interface LogDirectory {
 	path: string;
 	token: string;
+	/** Hold the owner marker open independently of the old runtime's cleanup. */
+	retain(): LogDirectory;
 	close(): void;
 }
+type OwnerIdentity = Pick<LogDirectory, "path" | "token">;
 export interface TaskDirectory {
 	id: string;
 	path: string;
-	root: LogDirectory;
+	root: OwnerIdentity;
 	outputPath: string;
 	stderrPath: string;
 }
@@ -101,7 +104,7 @@ function ourUid(stat: fs.Stats): boolean {
 	const uid = process.geteuid?.() ?? process.getuid?.();
 	return uid === undefined || stat.uid === uid;
 }
-function owns(root: LogDirectory): boolean {
+export function ownsLogDirectory(root: OwnerIdentity): boolean {
 	try {
 		const stat = fs.lstatSync(root.path);
 		if (!stat.isDirectory() || stat.isSymbolicLink() || !ourUid(stat)) return false;
@@ -122,23 +125,29 @@ export function createLogDirectory(base: string = os.tmpdir()): LogDirectory {
 		}
 		throw error;
 	}
-	let closed = false;
-	return { path: dir, token, close() {
-		if (closed) return;
-		closed = true;
-		try {
-			if (!owns({ path: dir, token, close() {} })) return;
-			const meta = readOwnerMetadata(dir);
-			if (!meta || meta.ownerToken !== token || meta.closedAt !== null) return;
-			writeMetadata(dir, METADATA_NAME, { ...meta, closedAt: Date.now() });
-		} catch { /* shutdown must never throw, and close never deletes data */ }
-	} };
+	let leases = 0;
+	function retain(): LogDirectory {
+		leases++;
+		let closed = false;
+		return { path: dir, token, retain, close() {
+			if (closed) return;
+			closed = true;
+			if (--leases !== 0) return;
+			try {
+				if (!ownsLogDirectory({ path: dir, token })) return;
+				const meta = readOwnerMetadata(dir);
+				if (!meta || meta.ownerToken !== token || meta.closedAt !== null) return;
+				writeMetadata(dir, METADATA_NAME, { ...meta, closedAt: Date.now() });
+			} catch { /* shutdown must never throw, and close never deletes data */ }
+		} };
+	}
+	return retain();
 }
 export function createTaskDirectory(root: LogDirectory, id: string, now = Date.now()): TaskDirectory {
-	if (!TASK_ID.test(id) || !owns(root)) throw new Error("invalid task id or artifact directory ownership");
+	if (!TASK_ID.test(id) || !ownsLogDirectory(root)) throw new Error("invalid task id or artifact directory ownership");
 	const dir = path.join(root.path, id);
 	fs.mkdirSync(dir, { mode: 0o700 });
-	const task: TaskDirectory = { id, path: dir, root, outputPath: path.join(dir, `${id}.out.log`), stderrPath: path.join(dir, `${id}.err.log`) };
+	const task: TaskDirectory = { id, path: dir, root: { path: root.path, token: root.token }, outputPath: path.join(dir, `${id}.out.log`), stderrPath: path.join(dir, `${id}.err.log`) };
 	const meta: TaskMetadata = { schema: TASK_SCHEMA, version: 1, kind: "task", id, ownerToken: root.token, createdAt: now, endedAt: null, readyAt: null };
 	try {
 		writeMetadata(dir, TASK_MARKER, meta);
@@ -151,7 +160,7 @@ export function createTaskDirectory(root: LogDirectory, id: string, now = Date.n
 		throw error;
 	}
 }
-function readTaskMetadata(dir: string, root: LogDirectory): TaskMetadata | undefined {
+function readTaskMetadata(dir: string, root: OwnerIdentity): TaskMetadata | undefined {
 	try {
 		const stat = fs.lstatSync(dir);
 		if (!stat.isDirectory() || stat.isSymbolicLink()) return;
@@ -164,6 +173,19 @@ function readTaskMetadata(dir: string, root: LogDirectory): TaskMetadata | undef
 		return meta as unknown as TaskMetadata;
 	} catch { return; }
 }
+/** Before reopening a copy on reload, require the original owned, unended directory. */
+export function assertTaskWritable(task: TaskDirectory): void {
+	const meta = readTaskMetadata(task.path, task.root);
+	if (!ownsLogDirectory(task.root) || meta?.id !== task.id || meta.endedAt !== null) throw new Error("observation copy no longer has its original active owner");
+	for (const file of [task.outputPath, task.stderrPath, task.outputPath + ".1", task.stderrPath + ".1"]) {
+		try {
+			if (!fs.lstatSync(file).isFile()) throw new Error("observation copy is no longer a regular file");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+}
+
 /** Remember a process group so a dead runtime cannot GC an unconfirmed survivor. */
 export function setTaskProcess(task: TaskDirectory, pid: number | null): void {
 	try {
@@ -175,7 +197,7 @@ export function setTaskProcess(task: TaskDirectory, pid: number | null): void {
 export function markTaskReady(task: TaskDirectory, endedAt: number, now = Date.now()): boolean {
 	try {
 		const meta = readTaskMetadata(task.path, task.root);
-		if (!meta || !owns(task.root)) return false;
+		if (!meta || !ownsLogDirectory(task.root)) return false;
 		if (meta.readyAt !== null) return true;
 		writeMetadata(task.path, TASK_MARKER, { ...meta, endedAt, readyAt: now, resourcePid: null });
 		return true;
@@ -214,7 +236,7 @@ interface Candidate {
 }
 function hasLiveTaskGroup(dir: string, token: string | undefined): boolean {
 	if (!token) return false; // version-1 flat legacy directories have no per-task markers
-	const root = { path: dir, token, close() {} };
+	const root = { path: dir, token };
 	for (const name of fs.readdirSync(dir)) {
 		const child = path.join(dir, name), stat = fs.lstatSync(child);
 		if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
@@ -248,7 +270,7 @@ export function cleanOldLogDirectories(now = Date.now(), base: string = os.tmpdi
 			if (!stat.isDirectory() || stat.isSymbolicLink() || !ourUid(stat)) continue;
 			const meta = readOwnerMetadata(dir);
 			if (!meta || meta.hostname !== os.hostname()) continue;
-			if (options.current?.path === dir && owns(options.current)) {
+			if (options.current?.path === dir && ownsLogDirectory(options.current)) {
 				for (const id of fs.readdirSync(dir)) {
 					if (!TASK_ID.test(id) || options.protectedIds?.has(id)) continue;
 					const taskPath = path.join(dir, id), taskStat = fs.lstatSync(taskPath);
@@ -279,7 +301,7 @@ export function cleanOldLogDirectories(now = Date.now(), base: string = os.tmpdi
 			const meta = readOwnerMetadata(item.root);
 			if (!meta || meta.ownerToken !== item.token || meta.hostname !== os.hostname()) continue;
 			if (item.task) {
-				if (!options.current || !owns(options.current) || options.protectedIds?.has(path.basename(item.path))) continue;
+				if (!options.current || !ownsLogDirectory(options.current) || options.protectedIds?.has(path.basename(item.path))) continue;
 			} else if (meta.closedAt === null && isPidAlive(meta.pid) || hasLiveTaskGroup(item.path, meta.ownerToken)) continue;
 			// Recheck activity in case another process wrote between discovery/removal.
 			const info = treeInfo(item.path, item.task);

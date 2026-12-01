@@ -29,7 +29,7 @@ export class ObservationLog {
 		try {
 			for (const name of names) {
 				const target = paths[name]!;
-				const fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+				const fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0), 0o600);
 				let stream: BoundedLog;
 				try { stream = createBoundedLog(target, { fd, maxBytes: streamLimit, onTruncate }); }
 				catch (error) { fs.closeSync(fd); throw error; }

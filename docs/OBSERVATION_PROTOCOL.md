@@ -158,18 +158,31 @@ do not publish the job fact again. A disposed runtime also releases its backstop
 and owner marker when late I/O/close events finally confirm its resources gone,
 without rearming polling or calling a stale Pi API.
 
-`monitor_stop`, observation timeout, excessive-output stop, loop stop, Pi exit,
-reload and session replacement close only observation resources. Business jobs
+`monitor_stop`, observation timeout, excessive-output stop, loop stop, Pi exit
+and session replacement close only observation resources. Business jobs
 continue according to the runner's policy. Source problems are reported separately
 from failures writing a disposable copy. Neither cancels business work.
+
+Same-session `/reload` closes the old readers and reconnects active observations
+under the original IDs, with the same deadlines, watch state, copy paths and Loop
+activity IDs. It resumes file/job readers from verified stream cursors; the original
+job/run remains pinned even if a manifest is replaced at the same path. WebSocket
+reconnection marks `sourceGap` because frames sent while disconnected cannot be
+replayed. An unconfirmed old reader or an observation with a missing Loop owner
+is not reopened. Only this reload call can consume a handoff. Pending terminal
+facts carry over without replaying accepted messages or restarting completed
+observations. A validated result remains reportable when the monotonic deadline
+cuts off its log drain; the report marks the incomplete tail. Job reads stage
+bounded batches until the manifest is rechecked. Missing or unsafe disposable
+copies do not stop reading the original source.
 
 Terminal reports retain safe response/tool-batch boundary delivery and Esc
 protection. Start is an observation receipt, not proof that work completed. The
 model must obtain and verify all required results before its final report.
 
-There is no automatic task discovery, job restart or session restoration in this
-step. Reconnect explicitly using the original manifest. Pi cannot send a model
-notification while its process is not running.
+There is no automatic task discovery, job restart, or observation restoration
+after exit or session replacement. Reconnect explicitly using the original
+manifest. Pi cannot send a model notification while its process is not running.
 
 ## Storage and permissions
 

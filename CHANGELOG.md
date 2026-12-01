@@ -1,5 +1,11 @@
 # Changelog — pi-cc-monitor
 
+## [0.20.0] - 2026-12-01
+
+### Fixed
+- Reconnect observations across same-session `/reload` with their original IDs, deadlines, once watches, Loop bindings and disposable copies. Resume file/job cursors, mark WebSocket reconnect gaps, and carry unhanded terminal reports forward without resubmitting business work. Scope the handoff to one host reload; require the original Loop owner before reconnecting.
+- Preserve a validated terminal fact if the deadline cuts off log draining. Recheck job identity before committing staged log bytes, use a monotonic observation deadline, and continue observing when local copies cannot be safely reopened.
+
 ## [0.19.1] - 2026-12-01
 
 ### Fixed
