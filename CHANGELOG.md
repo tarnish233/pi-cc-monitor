@@ -1,5 +1,14 @@
 # Changelog — pi-cc-monitor
 
+## [0.19.1] - 2026-12-01
+
+### Fixed
+- Buffer live `events` output inside `pi-cc-monitor` while the host is busy instead of pushing it into Pi's `one-at-a-time` steering queue, aligning with Claude Code's single-queue batch drain:
+  - Flush buffered live events in chronological order **before** terminal notices at `turn_end` (via Pi's `triggerTurn: false` boundary lane) with at most one `{ continue: true }` continuation, eliminating lane inversion where terminal completions jumped ahead of stale progress cards and preventing one-per-turn wakeup storms.
+  - Fold undelivered buffered live output into synchronous `monitor_stop` `finalLines` and non-job terminal notices (`timeout`, `closed`, `error`, `/tasks` stop), while dropping stale buffered progress on `job` completion (which already carries log tails), `flooded`, `loop:stopped`, and `action: "update"` policy changes.
+  - Increment `eventCount` only when events are actually delivered or folded into a final receipt/notice, so dropped or still-buffered events never inflate delivered counts.
+  - Preserve single-wakeup ordering at `agent_settled` / `session_tree`, Esc abort safety (append without restarting), and idle fallback recovery after cancelled `/tree` navigation.
+
 ## [0.19.0] - 2026-11-30
 
 ### Added

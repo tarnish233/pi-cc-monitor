@@ -552,3 +552,169 @@ test("shutdown cancels the idle fallback before its first await", async t => {
 	assert.equal(h.sent.length, 0, "the fallback timer must not fire on the disposed runtime");
 	assert.equal(h.starts.length, 0);
 });
+
+async function waitForBufferedBatch(outputPath, text) {
+	const deadline = Date.now() + 5000;
+	while (Date.now() < deadline) {
+		if (fs.existsSync(outputPath) && fs.readFileSync(outputPath, "utf8").includes(text)) {
+			// Exceed the 200ms LineBatcher window so the matched line has flushed out of batcher into pendingLive.
+			await new Promise(resolve => setTimeout(resolve, 260));
+			return;
+		}
+		await new Promise(resolve => setTimeout(resolve, 10));
+	}
+	throw new Error(`Observation copy ${outputPath} never recorded ${text}`);
+}
+
+async function snapshotOf(h, id) {
+	const list = await h.tools.get("monitor_list").execute("list", {}, undefined, undefined, h.ctx);
+	return list.details.monitors.find(item => item.id === id);
+}
+
+async function waitForStatus(h, id, status) {
+	const deadline = Date.now() + 5000;
+	while (Date.now() < deadline) {
+		if ((await snapshotOf(h, id))?.status === status) return;
+		await new Promise(resolve => setTimeout(resolve, 10));
+	}
+	throw new Error(`Monitor ${id} never reached status ${status}`);
+}
+
+test("busy live events stay out of steeringQueue, drop stale progress on job completion, and flush in model-visible order at turn_end", async t => {
+	const h = harness(t);
+	const liveJob = createJob(h.ctx.cwd, { stdout: "STEP 1\n" });
+	const live = await h.tools.get("Monitor").execute("call-a", {
+		source: liveJob.source, mode: "events", description: "still running",
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(live.details.outputPath, "STEP 1");
+	fs.appendFileSync(liveJob.stdout, "STEP 2\n");
+	await waitForBufferedBatch(live.details.outputPath, "STEP 2");
+
+	const doneJob = createJob(h.ctx.cwd, { stdout: "STALE PROGRESS\n" });
+	const done = await h.tools.get("Monitor").execute("call-b", {
+		source: doneJob.source, mode: "events", description: "completes before boundary",
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(done.details.outputPath, "STALE PROGRESS");
+	doneJob.status("succeeded");
+	await waitForStatus(h, done.details.taskId, "completed");
+
+	assert.equal(h.sent.length, 0, "busy events and completions wait for the turn boundary");
+	assert.equal(h.entries().length, 0);
+	assert.equal(h.session.agent.peekQueuedMessages().length, 0, "nothing enters Pi's one-at-a-time steering queue");
+	assert.equal((await snapshotOf(h, live.details.taskId)).eventCount, 0, "buffered events are not counted as delivered yet");
+	assert.equal((await snapshotOf(h, done.details.taskId)).eventCount, 0, "dropped stale events are not counted as delivered");
+
+	assert.equal(await h.finishTurn(), true, "one continuation covers the whole flushed batch");
+	assert.equal(h.errors.length, 0);
+	assert.equal(h.session.agent.peekQueuedMessages().length, 0);
+	assert.equal(h.sent.length, 3, "two live batches for the running monitor + one terminal completion; stale progress dropped");
+	// Verify real Pi session persistence and model-visible context order, not just sendMessage call order.
+	const entries = h.entries();
+	assert.deepEqual(
+		entries.map(entry => [entry.details.monitorId, entry.details.cause, entry.details.eventCount]),
+		[
+			[live.details.taskId, "output", 1],
+			[live.details.taskId, "output", 2],
+			[done.details.taskId, "job", 0],
+		],
+	);
+	assert.match(entries[0].content, /STEP 1/);
+	assert.match(entries[1].content, /STEP 2/);
+	const customInContext = h.session.agent.state.messages.filter(msg => msg.role === "custom");
+	assert.deepEqual(customInContext.map(msg => [msg.details.monitorId, msg.details.cause]), [
+		[live.details.taskId, "output"],
+		[live.details.taskId, "output"],
+		[done.details.taskId, "job"],
+	]);
+	assert.equal((await snapshotOf(h, live.details.taskId)).eventCount, 2);
+	assert.equal((await snapshotOf(h, done.details.taskId)).eventCount, 0);
+	assert.equal(await h.finishTurn(), false, "no lingering one-at-a-time follow-up turns");
+});
+
+test("busy context-only live output appends at turn_end without requesting a continuation", async t => {
+	const h = harness(t);
+	const job = createJob(h.ctx.cwd, { stdout: "QUIET STEP\n" });
+	const watch = await h.tools.get("Monitor").execute("call-ctx", {
+		source: job.source, mode: "events", description: "quiet live", notify: { output: "context" },
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(watch.details.outputPath, "QUIET STEP");
+	assert.equal(h.sent.length, 0);
+	assert.equal((await snapshotOf(h, watch.details.taskId)).eventCount, 0);
+	assert.equal(await h.finishTurn(), false, "context-only output must not request a continuation turn");
+	assert.equal(h.entries().length, 1);
+	assert.equal(h.entries()[0].details.notifyLevel, "context");
+	assert.equal((await snapshotOf(h, watch.details.taskId)).eventCount, 1);
+});
+
+test("busy monitor_stop folds buffered live batches into finalLines while action=update drops them without counting", async t => {
+	const h = harness(t);
+	const stopJob = createJob(h.ctx.cwd, { stdout: "PRE-STOP LINE\n" });
+	const stopped = await h.tools.get("Monitor").execute("call-stop", {
+		source: stopJob.source, mode: "events", description: "stopped busy",
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(stopped.details.outputPath, "PRE-STOP LINE");
+	const stopReceipt = await h.tools.get("monitor_stop").execute("stop-1", { id: stopped.details.taskId }, undefined, undefined, h.ctx);
+	assert.equal(stopReceipt.details.stopped, true);
+	assert.ok(stopReceipt.details.finalLines?.includes("PRE-STOP LINE"), "buffered live output must be returned synchronously in finalLines");
+	assert.match(stopReceipt.content[0].text, /Final matched output:\n.*PRE-STOP LINE/);
+	assert.equal((await snapshotOf(h, stopped.details.taskId)).eventCount, 1);
+
+	const muteJob = createJob(h.ctx.cwd, { stdout: "STALE MUTE\n" });
+	const muted = await h.tools.get("Monitor").execute("call-mute", {
+		source: muteJob.source, mode: "events", description: "muted busy",
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(muted.details.outputPath, "STALE MUTE");
+	await h.tools.get("Monitor").execute("upd-1", { action: "update", id: muted.details.taskId, watches: [] }, undefined, undefined, h.ctx);
+	assert.equal((await snapshotOf(h, muted.details.taskId)).eventCount, 0, "dropped events must not inflate delivered eventCount");
+
+	assert.equal(await h.finishTurn(), false, "no folded/dropped events trigger an extra turn");
+	assert.equal(h.sent.length, 0);
+	assert.equal(h.entries().length, 0);
+});
+
+test("busy non-job timeout folds buffered live batches into the terminal card", async t => {
+	const h = harness(t);
+	const job = createJob(h.ctx.cwd, { stdout: "BEFORE TIMEOUT\n" });
+	const watch = await h.tools.get("Monitor").execute("call-timeout", {
+		source: job.fileSource, mode: "events", description: "timeout busy", timeout_ms: 1000,
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(watch.details.outputPath, "BEFORE TIMEOUT");
+	await waitForStatus(h, watch.details.taskId, "timed_out");
+	assert.equal(h.sent.length, 0);
+	assert.equal(await h.finishTurn(), true);
+	const entries = h.entries();
+	assert.equal(entries.length, 1);
+	assert.equal(entries[0].details.cause, "timeout");
+	assert.ok(entries[0].details.finalLines.includes("BEFORE TIMEOUT"));
+	assert.equal(entries[0].details.eventCount, 1);
+});
+
+test("agent_settled flushes buffered live events before completions with a single wakeup, and honors Esc abort", async t => {
+	const h = harness(t);
+	const liveJob = createJob(h.ctx.cwd, { stdout: "SETTLE LIVE 1\n" });
+	const live = await h.tools.get("Monitor").execute("call-s1", {
+		source: liveJob.source, mode: "events", description: "settle live",
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(live.details.outputPath, "SETTLE LIVE 1");
+	await finished(h);
+	assert.equal(h.sent.length, 0);
+	h.session._isAgentRunActive = false;
+	await h.emit("agent_settled", { aborted: false });
+	assert.equal(h.entries().length, 2);
+	assert.deepEqual(h.entries().map(entry => entry.details.cause), ["output", "job"]);
+	assert.equal(h.sent[0].options.triggerTurn, false, "live event appends before the sole terminal wakeup");
+	assert.equal(h.sent[1].options.triggerTurn, true);
+	assert.equal(h.starts.length, 1, "at most one idle run starts for the combined flush");
+
+	// Esc abort stores buffered live events without restarting a run.
+	h.session._isAgentRunActive = true;
+	fs.appendFileSync(liveJob.stdout, "SETTLE LIVE 2\n");
+	await waitForBufferedBatch(live.details.outputPath, "SETTLE LIVE 2");
+	assert.equal(h.entries().length, 2);
+	h.session._isAgentRunActive = false;
+	await h.emit("agent_settled", { aborted: true });
+	assert.equal(h.entries().length, 3);
+	assert.equal(h.sent[2].options.triggerTurn, false);
+	assert.equal(h.starts.length, 1, "Esc abort never starts a new run");
+	assert.equal((await snapshotOf(h, live.details.taskId)).eventCount, 2);
+});
