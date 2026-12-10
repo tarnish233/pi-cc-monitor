@@ -1,5 +1,10 @@
 # Changelog — pi-cc-monitor
 
+## [0.20.1] - 2026-12-10
+
+### Changed
+- Require CLI loading, tests, and typechecks against Pi 1.6.0 and npm `latest` before publishing. Observation behavior is unchanged.
+
 ## [0.20.0] - 2026-12-01
 
 ### Fixed
