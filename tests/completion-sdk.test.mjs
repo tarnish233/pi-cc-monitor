@@ -22,18 +22,25 @@ async function until(predicate) {
 
 const terminalEntries = session => session.sessionManager.getBranch().filter(entry =>
 	entry.type === "custom_message" && entry.customType === "Monitor" && entry.details?.cause === "job");
-const hasCompletion = messages => messages.some(message =>
-	message.role === "custom" && message.customType === "Monitor" && message.details?.status === "completed");
+const compactedSummary = "Continue when the observed jobs finish.";
+// The provider receives custom entries as user-role text, not their metadata.
+const messageText = message => typeof message.content === "string" ? message.content : message.content.map(block => block.text ?? "").join("");
+const isCompletion = message => message.role === "user" && messageText(message).includes("SDK-COMPLETED");
+const hasCompletion = messages => messages.some(isCompletion);
 
 const cases = [
-	{ boundary: "tool batch", terminal: "turn" },
-	{ boundary: "streamed text", terminal: "turn" },
-	{ boundary: "tool batch", terminal: "turn", jobs: 2 },
-	{ boundary: "streamed text", terminal: "turn", queued: true },
-	{ boundary: "streamed text", terminal: "turn", aborted: true },
+	{ boundary: "tool batch" },
+	{ boundary: "streamed text" },
+	{ boundary: "tool batch", jobs: 2 },
+	{ boundary: "streamed text", queued: true },
+	{ boundary: "streamed text", aborted: true },
+	{ boundary: "manual compaction", jobs: 2 },
+	{ boundary: "manual compaction", jobs: 2, queued: true },
 ];
-for (const { boundary, terminal, jobs = 1, queued = false, aborted = false } of cases) {
-	test(`real SDK safe ${boundary}: terminal=${terminal}, jobs=${jobs}, queued=${queued}, aborted=${aborted}`, async t => {
+for (const { boundary, jobs = 1, queued = false, aborted = false } of cases) {
+	test(`real SDK safe ${boundary}: jobs=${jobs}, queued=${queued}, aborted=${aborted}`, async t => {
+		const manualCompaction = boundary === "manual compaction";
+		const promptAfterCompaction = manualCompaction && queued;
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "monitor-sdk-"));
 		const cwd = path.join(root, "project"), agentDir = path.join(root, "agent");
 		fs.mkdirSync(cwd);
@@ -47,7 +54,7 @@ for (const { boundary, terminal, jobs = 1, queued = false, aborted = false } of 
 			contextWindow: 128000, maxTokens: 1024,
 		};
 		const settingsManager = SettingsManager.inMemory({
-			cacheWarming: "off", compaction: { enabled: false }, retry: { enabled: false },
+			cacheWarming: "off", compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false },
 		});
 		const modelRuntime = await ModelRuntime.create({
 			authPath: path.join(agentDir, "auth.json"), modelsPath: null, refreshOnCreate: false,
@@ -56,9 +63,9 @@ for (const { boundary, terminal, jobs = 1, queued = false, aborted = false } of 
 			api: model.api, baseUrl: model.baseUrl, apiKey: "fixture-not-a-real-credential", models: [model],
 			streamSimple: () => { throw new Error("Provider/network calls are forbidden in this fixture"); },
 		});
-		let session, abortPromise;
+		let session, abortPromise, queuedPrompt, terminalCountWhileBusy;
 		const errors = [], events = [], requests = [];
-		const expectedRequests = aborted || boundary === "streamed text" && terminal === "context" ? 2 : 3;
+		const expectedRequests = aborted ? 2 : promptAfterCompaction ? 4 : 3;
 		t.after(async () => {
 			try {
 				if (session) await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -75,20 +82,29 @@ for (const { boundary, terminal, jobs = 1, queued = false, aborted = false } of 
 				const list = await runner.getToolDefinition("monitor_list").execute("inspect", {}, undefined, undefined, runner.createContext());
 				return list.details.monitors.length === jobs && list.details.monitors.every(item => item.status === "completed");
 			});
-			assert.equal(terminalEntries(session).length, 0, "completion is not inserted mid-response or mid-batch");
+			terminalCountWhileBusy = terminalEntries(session).length;
 		};
 		const loader = new DefaultResourceLoader({
 			cwd, agentDir, settingsManager,
 			additionalExtensionPaths: [path.join(extensionDir, "index.ts")],
 			noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-			extensionFactories: [pi => pi.registerTool({
-				name: "independent_work", label: "Independent work", description: "Fixture independent analysis",
-				parameters: { type: "object", properties: {}, additionalProperties: false },
-				async execute() {
+			extensionFactories: [pi => {
+				if (manualCompaction) pi.on("session_before_compact", async ({ reason, preparation }, ctx) => {
+					assert.equal(reason, "manual");
+					assert.equal(ctx.isIdle(), false);
 					await completeDuringCurrentWork();
-					return { content: [{ type: "text", text: "Independent analysis finished" }], details: {} };
-				},
-			})],
+					const { firstKeptEntryId, tokensBefore } = preparation;
+					return { compaction: { summary: compactedSummary, firstKeptEntryId, tokensBefore } };
+				});
+				pi.registerTool({
+					name: "independent_work", label: "Independent work", description: "Fixture independent analysis",
+					parameters: { type: "object", properties: {}, additionalProperties: false },
+					async execute() {
+						await completeDuringCurrentWork();
+						return { content: [{ type: "text", text: "Independent analysis finished" }], details: {} };
+					},
+				});
+			}],
 		});
 		await loader.reload();
 		assert.deepEqual(loader.getExtensions().errors, []);
@@ -97,13 +113,18 @@ for (const { boundary, terminal, jobs = 1, queued = false, aborted = false } of 
 			resourceLoader: loader, sessionManager: SessionManager.inMemory(cwd), noTools: true,
 		}));
 		await session.bindExtensions({ mode: "print", onError: error => errors.push(error) });
-		session.subscribe(event => events.push(event.type));
+		session.subscribe(event => {
+			events.push(event.type);
+			// The interactive host submits input queued during /compact at compaction_end.
+			if (promptAfterCompaction && event.type === "compaction_end") {
+				queuedPrompt = session.prompt("Separate queued request");
+			}
+		});
 		// Keep real AgentSession request preparation, tool execution, persistence,
 		// boundaries and settlement; only replace the provider's response stream.
 		session.agent.streamFunction = async (_model, context) => {
 			const index = requests.length;
 			requests.push(structuredClone(context.messages));
-			assert.ok(index < expectedRequests, "no duplicate request or context-only/aborted wakeup");
 			let content;
 			if (index === 0) {
 				content = Array.from({ length: jobs }, (_, job) => ({
@@ -111,21 +132,11 @@ for (const { boundary, terminal, jobs = 1, queued = false, aborted = false } of 
 						source: fixtures[job].source, mode: "completion", description: `SDK completion ${job}`, timeout_ms: 10000,
 					},
 				}));
-			} else if (index === 1) {
-				assert.equal(hasCompletion(context.messages), false, "the fixture is still running at this request");
+			} else if (index === 1 || (promptAfterCompaction && index === 2)) {
 				content = boundary === "tool batch"
 					? [{ type: "toolCall", id: "independent", name: "independent_work", arguments: {} }]
 					: [{ type: "text", text: "Independent phase finished; ready to incorporate the background result" }];
 			} else {
-				assert.equal(hasCompletion(context.messages), true, "the next provider request includes completed");
-				assert.equal(terminalEntries(session).length, jobs);
-				if (queued) assert.ok(context.messages.some(message => message.role === "user" &&
-					(typeof message.content === "string" ? message.content : message.content.map(block => block.text ?? "").join("")) === "Separate queued request"));
-				if (boundary === "tool batch") {
-					const notice = context.messages.findIndex(message => message.role === "custom" && message.customType === "Monitor");
-					const result = context.messages.findIndex(message => message.role === "toolResult" && message.toolCallId === "independent");
-					assert.ok(result >= 0 && notice > result, "the completion follows the complete tool batch");
-				}
 				content = [{ type: "text", text: "Final response using SDK-COMPLETED" }];
 			}
 			const message = {
@@ -152,11 +163,39 @@ for (const { boundary, terminal, jobs = 1, queued = false, aborted = false } of 
 		};
 		await session.prompt("Start background work and continue independent analysis before using its result");
 		await abortPromise;
-		assert.equal(requests.length, expectedRequests);
-		assert.equal(terminalEntries(session).length, jobs);
-		assert.ok(terminalEntries(session).every(entry => entry.details.stdoutTail.includes("SDK-COMPLETED")));
-		assert.equal(events.filter(type => type === "agent_start").length, 1, "the original agent run continues");
-		assert.equal(events.filter(type => type === "agent_settled").length, 1, "no stale result launches another run");
+		if (manualCompaction) {
+			assert.equal(requests.length, 2, "the original run went idle before compaction");
+			await session.compact();
+			await queuedPrompt;
+			await until(() => requests.length >= expectedRequests && session.isIdle);
+		}
+		// Pi turns a thrown provider callback into an error response. Assert on
+		// captured requests and the persisted reply outside that callback.
+		assert.equal(requests.length, expectedRequests, "no duplicate request or aborted wakeup");
+		assert.equal(terminalCountWhileBusy, 0, "completion is not inserted mid-response or mid-batch");
+		assert.equal(hasCompletion(requests[1]), false);
+		if (promptAfterCompaction) assert.equal(hasCompletion(requests[2]), false, "the queued request reaches a safe delivery boundary");
+		const entries = terminalEntries(session);
+		assert.equal(entries.length, jobs);
+		assert.ok(entries.every(entry => entry.details.stdoutTail.includes("SDK-COMPLETED")));
+		if (!aborted) {
+			const context = requests.at(-1);
+			for (const entry of entries) assert.ok(context.some(message => isCompletion(message) && messageText(message).includes(entry.content)),
+				"the next provider request includes each completion");
+			if (manualCompaction) assert.ok(context.some(message => message.role === "user" && messageText(message).includes(compactedSummary)), "the request uses the compacted context");
+			if (queued) assert.ok(context.some(message => message.role === "user" && messageText(message) === "Separate queued request"));
+			if (boundary === "tool batch") {
+				const notice = context.findIndex(isCompletion);
+				const result = context.findIndex(message => message.role === "toolResult" && message.toolCallId === "independent");
+				assert.ok(result >= 0 && notice > result, "the completion follows the complete tool batch");
+			}
+			const final = session.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant")?.message;
+			assert.equal(final?.stopReason, "stop");
+			assert.deepEqual(final.content, [{ type: "text", text: "Final response using SDK-COMPLETED" }]);
+		}
+		const runs = manualCompaction ? 2 : 1;
+		assert.equal(events.filter(type => type === "agent_start").length, runs);
+		assert.equal(events.filter(type => type === "agent_settled").length, runs, "no stale result launches another run");
 		assert.equal(session.isIdle, true);
 		assert.deepEqual(errors, []);
 	});

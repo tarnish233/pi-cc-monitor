@@ -380,28 +380,73 @@ test("an already-idle completion starts one follow-up immediately", async t => {
 	assert.equal(h.entries().length, 1);
 });
 
-test("manual compaction stores pending completion; automatic compaction waits for settling", async t => {
+test("successful manual compaction waits until idle and wakes once for the whole batch", async t => {
 	const h = harness(t);
+	h.session._isAgentRunActive = false;
+	h.session._compactionAbortController = new AbortController();
+	await h.emit("session_before_compact", { reason: "manual" });
+	const first = (await finished(h)).details.taskId;
+	await h.emit("session_compact", { reason: "manual", willRetry: false });
+	// A later extension hook can still be running after Monitor sees session_compact.
+	const job = createJob(h.ctx.cwd, { stdout: "DURING COMPACTION\n" });
+	const live = await h.tools.get("Monitor").execute("compact-live", {
+		source: job.source, mode: "events", description: "still running after compaction",
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(live.details.outputPath, "DURING COMPACTION");
+	const last = (await finished(h)).details.taskId;
+	assert.equal(h.sent.length, 0, "the session is still compacting");
+
+	h.session._compactionAbortController = undefined;
+	assert.equal(await delivered(h), 3, "manual compaction does not emit agent_settled");
+	assert.deepEqual(h.entries().map(entry => entry.details.monitorId), [live.details.taskId, first, last]);
+	assert.deepEqual(h.sent.map(send => send.options.triggerTurn), [false, false, true]);
+	assert.equal(h.starts.length, 1);
+	await h.emit("agent_settled", { aborted: false });
+	assert.equal(h.sent.length, 3, "a later settlement does not redeliver the batch");
+});
+
+for (const [output, aborted] of [["turn", false], ["context", false], ["turn", true]]) test(`manual compaction respects live-only notify.output=${output}, late Esc=${aborted}`, async t => {
+	const h = harness(t);
+	h.session._isAgentRunActive = false;
+	const compaction = new AbortController();
+	h.session._compactionAbortController = compaction;
+	await h.emit("session_before_compact", { reason: "manual", signal: compaction.signal });
+	const job = createJob(h.ctx.cwd, { stdout: "DURING COMPACTION\n" });
+	const live = await h.tools.get("Monitor").execute("compact-live", {
+		source: job.source, mode: "events", description: "live during compaction", notify: { output },
+	}, undefined, undefined, h.ctx);
+	await waitForBufferedBatch(live.details.outputPath, "DURING COMPACTION");
+	await h.emit("session_compact", { reason: "manual", willRetry: false });
+	if (aborted) compaction.abort();
+	h.session._compactionAbortController = undefined;
+	assert.equal(await delivered(h), 1);
+	assert.deepEqual(h.entries().map(entry => entry.details.cause), ["output"]);
+	const wakes = output === "turn" && !aborted;
+	assert.equal(h.sent[0].options.triggerTurn, wakes);
+	assert.equal(h.starts.length, wakes ? 1 : 0);
+});
+
+test("automatic compaction leaves delivery to the active run's next boundary", async t => {
+	const h = harness(t);
+	h.session._autoCompactionAbortController = new AbortController();
 	await finished(h);
 	await h.emit("session_compact", { reason: "threshold", willRetry: true });
 	assert.equal(h.sent.length, 0);
-	h.session._isAgentRunActive = false;
-	h.session._compactionAbortController = new AbortController();
-	await h.emit("session_compact", { reason: "manual", willRetry: false });
+	h.session._autoCompactionAbortController = undefined;
+	assert.equal(await h.finishTurn({ tools: false }), true);
 	assert.equal(h.entries().length, 1);
-	assert.equal(h.starts.length, 0);
-	assert.equal(h.sent[0].options.triggerTurn, false);
-	h.session._compactionAbortController = undefined;
-	await h.emit("agent_settled", { aborted: false });
-	assert.equal(h.sent.length, 1);
+	assert.equal(h.starts.length, 0, "continuation runs inside the original run");
 });
 
-test("failed manual compaction also preserves the pending result without a new turn", async t => {
+test("cancelled manual compaction preserves the pending result without a new turn", async t => {
 	const h = harness(t);
-	await finished(h);
 	h.session._isAgentRunActive = false;
+	h.session._compactionAbortController = new AbortController();
+	await finished(h);
+	h.session._compactionAbortController = undefined;
 	await h.emit("session_compact_failed", { reason: "manual", aborted: true });
 	assert.equal(h.entries().length, 1);
+	assert.equal(h.sent[0].options.triggerTurn, false);
 	assert.equal(h.starts.length, 0);
 });
 

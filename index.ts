@@ -224,13 +224,16 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	let activatingReload = false;
 	let session: ExtensionContext["sessionManager"] | undefined;
 	let resumeTimer: ReturnType<typeof setImmediate> | undefined;
+	let manualCompactionSignal: AbortSignal | undefined;
 	const canDeliver = () => !disposed && !activatingReload && !isReloading(session);
 	const isHostIdle = (): boolean => {
 		try { return canDeliver() && lastCtx?.isIdle() === true; } catch { return false; }
 	};
-	const completions = new TerminalOutbox<string>(pi, isHostIdle, scheduleMonitorPrune, canDeliver);
 	const pendingLive: PendingLive[] = [];
-	let liveFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+	const completions = new TerminalOutbox<string>(pi, isHostIdle, scheduleMonitorPrune, canDeliver, {
+		hasPending: () => pendingLive.length > 0,
+		flush: flushLive,
+	});
 	const outputBudget = new OutputBudget();
 	const globallySuppressed = new Map<string, number>();
 	let summaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -357,22 +360,6 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	function updateLiveFallback(): void {
-		if (disposed || !pendingLive.length) {
-			if (liveFallbackTimer) clearTimeout(liveFallbackTimer);
-			liveFallbackTimer = undefined;
-			return;
-		}
-		if (liveFallbackTimer) return;
-		liveFallbackTimer = setTimeout(() => {
-			liveFallbackTimer = undefined;
-			if (disposed || !pendingLive.length) return;
-			if (isHostIdle()) flushLive(false);
-			updateLiveFallback();
-		}, 200);
-		liveFallbackTimer.unref?.();
-	}
-
 	function takePendingLive(monitorId: string): { lines: string[]; count: number } {
 		const lines: string[] = [];
 		let count = 0;
@@ -384,43 +371,44 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 				if (item.outputLines?.length) lines.unshift(...item.outputLines);
 			}
 		}
-		updateLiveFallback();
+		completions.pendingChanged();
 		return { lines, count };
 	}
 
-	function flushLive(allowWake: boolean): { handedOff: boolean; wakes: boolean } {
-		if (!canDeliver() || !pendingLive.length) return { handedOff: false, wakes: false };
+	function flushLive(allowWake: boolean): boolean {
+		if (!canDeliver() || !pendingLive.length) return false;
 		const batch = pendingLive.splice(0);
-		updateLiveFallback();
-		const wakeIdle = allowWake && batch.some((item) => item.triggerTurn) && isHostIdle();
-		let handedOff = false, wakes = false, counted = false;
-		for (let i = 0; i < batch.length; i++) {
+		const last = batch.at(-1);
+		let wakingItem: PendingLive | undefined, counted = false;
+		for (const item of batch) {
 			if (disposed) break;
-			const item = batch[i]!;
-			const triggerTurn = wakeIdle && i === batch.length - 1;
+			const triggerTurn = allowWake && item === last && item.triggerTurn && isHostIdle();
 			const record = item.monitorId && item.count ? monitors.get(item.monitorId) : undefined;
 			const details = item.message.details as { eventCount?: number } | undefined;
 			if (record && details) details.eventCount = record.eventCount + item.count!;
 			try {
 				pi.sendMessage(item.message, { deliverAs: "steer", triggerTurn });
 				if (record) { record.eventCount += item.count!; counted = true; }
-				handedOff = true;
-				if (item.triggerTurn) wakes = true;
+				if (item.triggerTurn) wakingItem = item;
 			} catch {
 				// Live output is best-effort; drop a rejected entry rather than looping.
 			}
 		}
-		if (counted && !disposed) tasks.changed();
-		return { handedOff, wakes };
-	}
-
-	function flushPending(allowWake: boolean): void {
-		if (completions.size > 0) {
-			flushLive(false);
-			completions.flush(allowWake);
-			return;
+		// Keep the visible events in order. When a quiet event comes last, a
+		// hidden start message carries the real waking observation's Loop affinity.
+		if (allowWake && wakingItem && wakingItem !== last && isHostIdle()) {
+			const owner = wakingItem.message.details as { loopPrompt?: string; loopObservationGroup?: string | null } | undefined;
+			try {
+				pi.sendMessage({
+					customType: EVENT_MESSAGE_TYPE,
+					content: `The live notification from Monitor ${wakingItem.monitorId} above requested a response.`,
+					display: false,
+					details: { monitorId: wakingItem.monitorId, loopPrompt: owner?.loopPrompt, loopObservationGroup: owner?.loopObservationGroup ?? null },
+				}, { deliverAs: "steer", triggerTurn: true });
+			} catch { /* Live wakeups are best-effort, like the events they refer to. */ }
 		}
-		flushLive(allowWake);
+		if (counted && !disposed) tasks.changed();
+		return wakingItem !== undefined;
 	}
 
 	/**
@@ -434,14 +422,11 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		monitorId?: string,
 		count?: number,
 		outputLines?: string[],
-	): boolean {
-		if (disposed) return false;
+	): void {
+		if (disposed) return;
 		pendingLive.push({ monitorId, message, triggerTurn, count, outputLines });
-		if (!isHostIdle()) {
-			updateLiveFallback();
-			return true;
-		}
-		return flushLive(true).handedOff;
+		if (isHostIdle()) completions.flush(true);
+		else completions.pendingChanged();
 	}
 
 	function summaryLine(): string | undefined {
@@ -489,10 +474,10 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		level: OutputLevel = record.notify.terminal,
 		final = false,
 		structured?: { notices: string[]; outputLines: string[]; count?: number },
-	): boolean {
+	): void {
 		// A terminal result being finalized during reload belongs to the new
 		// runtime. Never send it through this instance's soon-to-be stale API.
-		if (disposed && (!savingReload || cause === "output")) return false;
+		if (disposed && (!savingReload || cause === "output")) return;
 		const events = record.mode === "events";
 		const description = sanitizeDisplay(record.description).replace(/\s+/g, " ").trim();
 		const exhausted = cause === "output" && record.kind !== "job" && Boolean(record.runtime.matcher?.snapshot().length) && !record.runtime.matcher!.hasRules();
@@ -551,9 +536,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		if (cause !== "output") {
 			message.details.notifyLevel = "turn";
 			completions.enqueue(record.id, message);
-			return true;
-		}
-		return publishOutput(message, level === "turn", record.id, structured?.count, cappedOutput);
+		} else publishOutput(message, level === "turn", record.id, structured?.count, cappedOutput);
 	}
 
 	function deliverOutput(record: MonitorRecord, lines: string[], count: number, requested: OutputLevel, suppressed = 0): void {
@@ -574,40 +557,41 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("agent_start", () => completions.cancelWakeRetry());
-	pi.on("session_before_tree", () => completions.cancelWakeRetry());
+	pi.on("session_before_tree", () => completions.cancelIdleWake());
 	pi.on("session_before_compact", (event) => {
-		if (event.reason === "manual") completions.cancelWakeRetry();
+		if (event.reason !== "manual") return;
+		manualCompactionSignal = event.signal;
+		completions.cancelIdleWake();
 	});
 	pi.on("turn_end", (event, ctx) => {
 		lastCtx = ctx;
 		if (disposed || event.outcome !== "completed" || ctx.signal?.aborted) return;
-		// Pi's triggerTurn:false lane appends after this response and all its
-		// tool results, outside the Esc-clearable steering/follow-up queues.
-		// Flush live events before terminal notices so order never inverts, and
-		// request at most one continuation; existing work satisfies it naturally.
-		const live = flushLive(false);
-		const terminal = completions.flush(false);
-		if (live.wakes || terminal) return { continue: true };
+		// Pi's triggerTurn:false lane appends after the entire tool batch, outside
+		// Esc-clearable queues. Existing work satisfies the continuation naturally.
+		if (completions.flush(false)) return { continue: true };
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		lastCtx = ctx;
-		// Fallback for results arriving after a boundary, or an interrupted run.
-		// Esc aborts the reply, not the outcome: store it without restarting.
-		flushPending(!event.aborted);
+		// An earlier settled handler can start a compaction; leave its pending
+		// facts for that operation. An aborted run stores facts without restarting.
+		if (isHostIdle()) completions.flush(!event.aborted);
 	});
 	pi.on("session_compact", (event, ctx) => {
 		if (event.reason !== "manual") return;
 		lastCtx = ctx;
-		flushPending(false);
+		// The summary is saved but Pi is still busy and can still receive Esc.
+		completions.deferWakeUntilIdle(manualCompactionSignal);
+		manualCompactionSignal = undefined;
 	});
 	pi.on("session_compact_failed", (event, ctx) => {
 		if (event.reason !== "manual") return;
 		lastCtx = ctx;
-		flushPending(false);
+		manualCompactionSignal = undefined;
+		completions.flush(false);
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		lastCtx = ctx;
-		if (ctx.isIdle()) flushPending(true);
+		if (ctx.isIdle()) completions.flush(true);
 	});
 
 	interface Ending {
@@ -789,7 +773,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	async function stopObservation(record: MonitorRecord, notifyModel = false): Promise<{ stopped: boolean; finalLines: string[] }> {
 		if (notifyModel) {
 			const stopped = await endMonitor(record, { status: "stopped", cause: "stopped", flush: true, notice: () => ({ notices: [STOPPED_NOTICE] }) });
-			if (stopped && isHostIdle()) flushPending(true);
+			if (stopped && isHostIdle()) completions.flush(true);
 			return { stopped, finalLines: [] };
 		}
 		let finalLines: string[] = [];
@@ -1245,7 +1229,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		pendingLive.push(...state.live);
 		if (state.unconfirmed.length) notify(ctx, "Monitor reload did not reopen observations with unconfirmed cleanup: " + state.unconfirmed.join(", ") + ". External work was not cancelled.", "warning");
 		refreshStatus();
-		updateLiveFallback();
+		completions.pendingChanged();
 		afterReload(ctx.sessionManager, () => activateRestored(state, ctx));
 	}
 	function resumeObservation(record: MonitorRecord, state: FileObservationCheckpoint | undefined): void {
@@ -1312,7 +1296,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		} finally { activatingReload = false; }
 		resumeTimer = setImmediate(() => {
 			resumeTimer = undefined;
-			if (isHostIdle()) flushPending(true);
+			if (isHostIdle()) completions.flush(true);
 			scheduleSummary();
 			scheduleMonitorPrune();
 		});
@@ -1348,6 +1332,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		const reload = event.reason === "reload";
 		// Set first: later I/O never sends through the old runtime's API.
 		disposed = true;
+		manualCompactionSignal = undefined;
 		savingReload = reload;
 		if (resumeTimer) clearImmediate(resumeTimer);
 		resumeTimer = undefined;
@@ -1361,7 +1346,6 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 			pendingLive.length = 0;
 			reloadHandoff.clear(ctx.sessionManager);
 		}
-		updateLiveFallback();
 		if (artifactInterval) clearInterval(artifactInterval);
 		if (artifactSweepTimer) clearTimeout(artifactSweepTimer);
 		if (summaryTimer) clearTimeout(summaryTimer);

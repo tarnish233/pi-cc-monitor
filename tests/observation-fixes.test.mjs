@@ -130,8 +130,10 @@ for (const finish of ['boundary', 'retry', 'aborted', 'loop-stop']) test(`an unc
     held = false;
     if (finish === 'retry') assert.equal((await h.call('monitor_stop', { id: receipt.taskId })).details.stopped, true);
     assert.ok(await until(async () => (await h.snapshots())[0].status === 'completed'));
-    if (finish === 'aborted') await h.emit('agent_settled', { aborted: true });
-    else await h.emit('turn_end', { outcome: 'completed' });
+    if (finish === 'aborted') {
+      h.setIdle(true);
+      await h.emit('agent_settled', { aborted: true });
+    } else await h.emit('turn_end', { outcome: 'completed' });
     if (finish === 'loop-stop') assert.equal(h.sent.length, 0, 'retiring a loop still discards its pending wakeup');
     else {
       assert.equal(h.sent.length, 1);
@@ -143,6 +145,7 @@ for (const finish of ['boundary', 'retry', 'aborted', 'loop-stop']) test(`an unc
       assert.match(message.content, /Read and verify/);
       assert.match(message.content, /cleanup remains unconfirmed/);
       assert.equal(options.triggerTurn, false, 'neither a boundary append nor Esc restarts the reply');
+      h.setIdle(true);
       await h.emit('agent_settled', { aborted: false });
       assert.equal(h.sent.length, 1, 'late cleanup does not publish the result twice');
     }

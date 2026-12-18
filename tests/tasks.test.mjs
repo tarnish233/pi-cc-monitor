@@ -293,11 +293,12 @@ test("standalone monitor: one native /cc-tasks, opened while busy, stops via end
 	assert.equal(list.details.monitors[0].id, armed.details.taskId);
 	assert.equal(list.details.monitors[0].status, "stopped");
 	assert.equal(runtime.sent.filter((entry) => entry.kind === "custom").length, 0, "a busy turn keeps its outcome out of the clearable queue");
+	runtime.state.idle = true;
+	runtime.state.pending = false;
 	await runtime.dispatch("agent_settled", { aborted: false });
-	assert.ok(
-		runtime.sent.some((entry) => entry.message?.customType === "Monitor" && entry.message.content.includes("[Monitor stopped")),
-		"monitor_stop's terminal notice",
-	);
+	const notice = runtime.sent.find((entry) => entry.message?.customType === "Monitor" && entry.message.content.includes("[Monitor stopped"));
+	assert.ok(notice, "monitor_stop's terminal notice");
+	assert.equal(notice.options.triggerTurn, true, "settling normally wakes for the queued notice");
 	assert.equal(runtime.state.aborts, 0);
 	assert.equal(runtime.sent.filter((entry) => entry.kind === "user").length, 0, "opening/closing writes no conversation");
 	runtime.input("escape");

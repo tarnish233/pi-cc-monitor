@@ -1,5 +1,11 @@
 # Changelog — pi-cc-monitor
 
+## [0.20.2] - 2026-12-18
+
+### Fixed
+- After successful manual or extension-started idle compaction, deliver queued live and terminal notifications in one batch with at most one wakeup. Leave notices queued if an older settlement overlaps compaction. Failed or cancelled compaction, including Esc after the summary is saved, still records facts without requesting a reply.
+- Keep the waking observation’s Loop identity when a context-only live event is last in the batch, without reordering the visible notices.
+
 ## [0.20.1] - 2026-12-10
 
 ### Changed
