@@ -31,7 +31,7 @@ test('public parameters expose typed sources, not command/legacy ws/monitorId ex
   const h = harness(t), schema = h.tools.get('Monitor').parameters;
   assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'description', 'id', 'loopPrompt', 'mode', 'notify', 'persistent', 'source', 'timeout_ms', 'watches']);
   assert.equal(schema.properties.timeout_ms.minimum, 1000); assert.equal(schema.properties.timeout_ms.maximum, 7200000);
-  for (const args of [{ description: 'x' }, { command: 'echo nope', description: 'x' }, { ws: { url: 'ws://x' }, description: 'x' }, { source: { monitorId: 'old' }, description: 'x' }]) assert.equal(check(schema, args), false);
+  for (const args of [{ command: 'echo nope', description: 'x' }, { ws: { url: 'ws://x' }, description: 'x' }, { source: { monitorId: 'old' }, description: 'x' }]) assert.equal(check(schema, args), false);
 });
 test('WebSocket watch notify is a string, while the top-level policy is an object', t => {
   const schema = harness(t).tools.get('Monitor').parameters;

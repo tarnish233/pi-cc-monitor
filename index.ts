@@ -1058,7 +1058,8 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 		renderMonitorMessage(message, options, theme, loadConfig().compactMessages));
 
 	pi.registerTool({
-		name: "Monitor", label: "Monitor", description: MONITOR_DESCRIPTION, promptSnippet: MONITOR_SNIPPET, promptGuidelines: MONITOR_PROMPT_GUIDELINES,
+		name: "Monitor", label: "Monitor", description: MONITOR_DESCRIPTION, promptSnippet: MONITOR_SNIPPET,
+		...(MONITOR_PROMPT_GUIDELINES.length ? { promptGuidelines: [...MONITOR_PROMPT_GUIDELINES] } : {}),
 		parameters: MonitorParameters, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, outputSchema: MonitorReceiptSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			lastCtx = ctx; if (disposed) throw new Error("This Monitor runtime has ended");
@@ -1103,10 +1104,10 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "monitor_stop",
 		label: "Stop Monitor",
-		description: "Stop an observation by id. Closes only its reader, connection and disposable copies; never cancels or signals the external job. Unconfirmed local cleanup stays listed and retryable.",
+		description: "Stop an observation by id without cancelling or signalling the external job. Unconfirmed cleanup stays retryable.",
 		promptSnippet: MONITOR_STOP_SNIPPET,
 		parameters: Type.Object({
-			id: Type.String({ description: "The monitor id returned by Monitor." }),
+			id: Type.String({ description: "Monitor id." }),
 		}),
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		outputSchema: Type.Object({ stopped: Type.Boolean(), id: Type.String(), status: Type.Optional(Type.String()), finalLines: Type.Optional(Type.Array(Type.String())) }),
@@ -1152,7 +1153,7 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "monitor_list",
 		label: "List Monitors",
-		description: "List this session's observations. Observation status and external job reports are separate; no job is started, cancelled or restarted.",
+		description: "List session observations separately from external job reports.",
 		promptSnippet: MONITOR_LIST_SNIPPET,
 		parameters: Type.Object({}),
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

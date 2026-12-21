@@ -113,7 +113,7 @@ test('failed setup with unconfirmed resources keeps a retryable identity until c
   } finally { Object.defineProperty(ObservationLog.prototype, 'active', active); await h.close(); }
 });
 
-test('schema and runtime agree on mode-dependent timeouts, source modes and WebSocket lexical bounds', async () => {
+test('runtime enforces mode-dependent timeouts, source modes and WebSocket lexical bounds while schema stays lean', async () => {
   const h = createHarness();
   try {
     const { compile } = await loadValidators(), check = compile(h.tools.get('Monitor').parameters), job = createJob(h.cwd);
@@ -129,8 +129,9 @@ test('schema and runtime agree on mode-dependent timeouts, source modes and WebS
     for (const value of bad) {
       const args = { description: 'invalid contract', ...value };
       if (value.action === 'update') delete args.description;
-      assert.equal(check.check(args), false, JSON.stringify(value)); await assert.rejects(h.call('Monitor', args));
+      await assert.rejects(h.call('Monitor', args), undefined, JSON.stringify(value));
     }
+    assert.equal(check.check({ description: 'too long', source: job.source, mode: 'events', timeout_ms: 7200001 }), false);
     assert.deepEqual(await h.snapshots(), []);
     for (const args of [
       { source: job.source, timeout_ms: 7200000 },

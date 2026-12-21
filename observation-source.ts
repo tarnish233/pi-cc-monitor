@@ -19,14 +19,15 @@ export const MAX_WS_URL_LENGTH = 4096;
 export const WS_URL_PATTERN = "^[Ww][Ss][Ss]?://(?![^/?#]*@)[\\x21-\\x22\\x24-\\x7e]+$(?![\\s\\S])";
 const WS_URL = new RegExp(WS_URL_PATTERN);
 const WS_TOKEN_PATTERN = "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$(?![\\s\\S])";
-const stringPath = () => Type.String({ minLength: 1, maxLength: 4096 });
-const replay = () => Type.Optional(Type.Union([Type.Literal("tail"), Type.Literal("now")], { description: "tail (default) replays at most the latest 64 KiB per source stream, then follows new bytes; now observes only new bytes." }));
-const host = () => Type.Optional(Type.String({ minLength: 1, maxLength: 255, description: "SSH destination on the execution host; uses existing ssh_config. No options or commands. Remote paths must be absolute. Python 3 must already be available there." }));
+export function stringEnum<const T extends readonly [string, ...string[]]>(values: T, description?: string) {
+	return Type.Unsafe<T[number]>({ type: "string", enum: [...values], ...(description ? { description } : {}) });
+}
+const replay = () => Type.Optional(stringEnum(["tail", "now"]));
 export const ObservationSourceSchema = Type.Union([
-	Type.Object({ kind: Type.Literal("file"), stdout: Type.Optional(stringPath()), stderr: Type.Optional(stringPath()), host: host(), from: replay() }, { additionalProperties: false, anyOf: [{ required: ["stdout"] }, { required: ["stderr"] }] }),
-	Type.Object({ kind: Type.Literal("job"), manifest: stringPath(), host: host(), from: replay() }, { additionalProperties: false }),
-	Type.Object({ kind: Type.Literal("ws"), url: Type.String({ minLength: 6, maxLength: MAX_WS_URL_LENGTH, pattern: WS_URL_PATTERN }), protocols: Type.Optional(Type.Array(Type.String({ pattern: WS_TOKEN_PATTERN }), { uniqueItems: true })) }, { additionalProperties: false }),
-]);
+	Type.Object({ kind: Type.Literal("file"), stdout: Type.Optional(Type.String()), stderr: Type.Optional(Type.String()), host: Type.Optional(Type.String()), from: replay() }, { additionalProperties: false }),
+	Type.Object({ kind: Type.Literal("job"), manifest: Type.String(), host: Type.Optional(Type.String()), from: replay() }, { additionalProperties: false }),
+	Type.Object({ kind: Type.Literal("ws"), url: Type.String(), protocols: Type.Optional(Type.Array(Type.String())) }, { additionalProperties: false }),
+], { description: "file (stdout/stderr), job (manifest), or ws (url/protocols). Optional remote SSH host uses ssh_config (omit for local; abs remote paths, Python 3). from: tail (<=64KiB, default) or now (file/job only)." });
 const WS_TOKEN = new RegExp(WS_TOKEN_PATTERN);
 export function normalizeSource(input: unknown, cwd: string): ObservationSource {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("source must describe a file, job manifest or WebSocket");
