@@ -51,7 +51,7 @@ def main():
     if not command or not 0 <= args.cancel_grace <= 3600:
         parser.error("provide one foreground command and a cancel grace between 0 and 3600 seconds")
     directory = Path(os.path.abspath(args.run_directory))
-    job_id = args.job_id or directory.name
+    job_id = args.job_id if args.job_id is not None else directory.name.lstrip("._-")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job_id):
         parser.error("job-id must be a 1–128 character identifier")
     for value in (args.runner, args.runner_id):

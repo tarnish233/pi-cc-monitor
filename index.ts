@@ -21,7 +21,7 @@ import { assertTaskWritable, cleanOldLogDirectories, createLogDirectory, createT
 import { FileObservation, normalizeSource, cloneSource, type ObservationSource, type FileSource, type JobSource, type SocketSource, type FileObservationCheckpoint } from "./observation-source.ts";
 import { ObservationLog } from "./observation-log.ts";
 import type { JobSnapshot } from "./job-protocol.ts";
-import { MonitorParameters, MonitorReceiptSchema, MonitorSnapshotSchema } from "./tool-schema.ts";
+import { MonitorParameters, MonitorReceiptSchema, MonitorSnapshotSchema, prepareMonitorArguments } from "./tool-schema.ts";
 export type { MonitorInput } from "./tool-schema.ts";
 import { registerTaskProvider, type TaskStopResult } from "./tasks.ts";
 import { formatDuration, releaseNotificationHover, setNotificationTui } from "./render.ts";
@@ -1060,13 +1060,38 @@ export default function piCcMonitorExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "Monitor", label: "Monitor", description: MONITOR_DESCRIPTION, promptSnippet: MONITOR_SNIPPET,
 		...(MONITOR_PROMPT_GUIDELINES.length ? { promptGuidelines: [...MONITOR_PROMPT_GUIDELINES] } : {}),
-		parameters: MonitorParameters, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, outputSchema: MonitorReceiptSchema,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		parameters: MonitorParameters, prepareArguments: prepareMonitorArguments, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }, outputSchema: MonitorReceiptSchema,
+		async execute(_toolCallId, rawParams, _signal, _onUpdate, ctx) {
+			const params = prepareMonitorArguments(rawParams);
 			lastCtx = ctx; if (disposed) throw new Error("This Monitor runtime has ended");
 			const allowed = new Set(["action", "id", "source", "mode", "description", "watches", "timeout_ms", "persistent", "notify", "loopPrompt"]);
 			if (Object.keys(params).some(key => !allowed.has(key))) throw new Error("Monitor is observation-only: command and legacy execution fields are no longer supported. Submit business work through an external runner, then provide a source.");
 			if (params.action === "update") {
-				if (Object.keys(params).some(key => !["action", "id", "watches", "notify"].includes(key))) throw new Error("update accepts only action, id, watches and notify; source/lifetime cannot change");
+				const extraKeys = Object.keys(params).filter(key => !["action", "id", "watches", "notify"].includes(key));
+				if (extraKeys.length) {
+					const strictEchoShape =
+						extraKeys.every(key => ["source", "mode", "description", "timeout_ms", "persistent"].includes(key)) &&
+						params.source !== undefined && params.description !== undefined &&
+						params.timeout_ms !== undefined && params.persistent !== undefined;
+					const target = params.id?.trim() ? monitors.get(params.id) : undefined;
+					let unchanged = false;
+					if (strictEchoShape && target && target.status === "running") {
+						try {
+							const echoed = normalizeSource(params.source, ctx.cwd);
+							const same = echoed.kind === target.source.kind && (
+								echoed.kind === "ws" && target.source.kind === "ws"
+									? echoed.url === target.source.url && JSON.stringify(echoed.protocols ?? []) === JSON.stringify(target.source.protocols ?? [])
+									: echoed.kind === "job" && target.source.kind === "job"
+										? echoed.manifest === target.source.manifest && echoed.host === target.source.host
+										: echoed.kind === "file" && target.source.kind === "file"
+											? echoed.stdout === target.source.stdout && echoed.stderr === target.source.stderr && echoed.host === target.source.host
+											: false
+							);
+							unchanged = same && (params.mode === undefined || params.mode === target.mode);
+						} catch { unchanged = false; }
+					}
+					if (!unchanged) throw new Error("update accepts only action, id, watches and notify; source/lifetime cannot change");
+				}
 				if (!params.id?.trim()) throw new Error("update requires an existing Monitor id");
 				const record = monitors.get(params.id); if (!record || record.status !== "running") throw new Error("update target is not a running observation; no work was started");
 				if (params.watches !== undefined && record.mode !== "events") throw new Error("watches require mode=events");

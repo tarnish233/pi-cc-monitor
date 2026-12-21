@@ -6,7 +6,8 @@ const { MONITOR_DESCRIPTION: description, MONITOR_PROMPT_GUIDELINES: guidelines,
 const { MonitorParameters } = await loadModule('tool-schema.ts');
 
 test('metadata directs business execution to native runners and names the bundled recorder', () => {
-  assert.deepEqual(guidelines, [], 'post-start guidance belongs in runtime receipts, not static system guidelines');
+  assert.equal(guidelines.length, 2, 'only minimal high-salience implicit triggers belong in static guidelines');
+  assert.ok(guidelines.every(rule => rule.includes('Monitor')));
   assert.match(description.split('\n')[0], /supplied source; no Bash preflight/);
   assert.match(description, /never starts, cancels, restarts/);
   assert.match(description, /external runner/);
@@ -15,6 +16,7 @@ test('metadata directs business execution to native runners and names the bundle
   assert.ok(recorder, 'the description names the bundled recorder');
   assert.equal(recorder, recorderPath);
   assert.ok(fs.existsSync(recorderPath), `${recorderPath} ships with the package`);
+  assert.match(description, /job\.json/);
   assert.match(description, /stable project storage/);
 });
 test('pre-call mode, waiting and update contracts remain concise and intact', () => {
@@ -28,7 +30,9 @@ test('pre-call mode, waiting and update contracts remain concise and intact', ()
 });
 test('Monitor static tool metadata stays within a minimalist Pi token budget', () => {
   const paramsJson = JSON.stringify(MonitorParameters);
-  assert.ok(description.length <= 1500, `MONITOR_DESCRIPTION too large: ${description.length} chars`);
+  const guidelinesText = guidelines.join('\n');
+  assert.ok(description.length <= 1650, `MONITOR_DESCRIPTION too large: ${description.length} chars`);
   assert.ok(paramsJson.length <= 2400, `MonitorParameters too large: ${paramsJson.length} chars`);
-  assert.ok(description.length + paramsJson.length <= 3800, `combined Monitor definition too large: ${description.length + paramsJson.length} chars`);
+  assert.ok(guidelinesText.length <= 620, `MONITOR_PROMPT_GUIDELINES too large: ${guidelinesText.length} chars`);
+  assert.ok(description.length + paramsJson.length <= 3950, `combined Monitor definition too large: ${description.length + paramsJson.length} chars`);
 });

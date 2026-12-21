@@ -1,5 +1,14 @@
 # Changelog — pi-cc-monitor
 
+## [0.20.3] - 2026-12-21
+
+### Changed
+- Slim `Monitor`, `monitor_stop`, and `monitor_list` tool descriptions, parameter schemas, and system prompt guidelines by ~60% (~3,211 → ~1,270 tokens) while adding explicit budget guardrails and keeping detached-runner (`tmux` + `job-wrapper.py`) guidance for multi-minute work and slow scans (`timeout <= 30s`).
+
+### Fixed
+- Add `prepareMonitorArguments` (registered via Pi's `prepareArguments` hook with an execute-time fallback) so strict-schema tool-call adapters that emit empty optional strings (`id: ""`, `source.host: ""`, `loopPrompt: ""`, `stderr: ""`), strict `mode=completion` with `watches: []`, or placeholder/unchanged-echo start fields on `action=update` work without weakening real validation or source/lifetime immutability.
+- Strip leading `._-` characters when `examples/job-wrapper.py` derives a default `jobId` from a hidden run directory basename (explicit `--job-id` remains strictly validated).
+
 ## [0.20.2] - 2026-12-18
 
 ### Fixed

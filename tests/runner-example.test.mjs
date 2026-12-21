@@ -23,6 +23,20 @@ test('recorder writes valid atomic metadata/results, stable logs, and rejects du
     const before = fs.readFileSync(path.join(root, 'job.json'), 'utf8'); assert.equal(recorder(h.cwd, root, "console.log('SHOULD_NOT_RUN')").status, 2); assert.equal(fs.readFileSync(path.join(root, 'job.json'), 'utf8'), before); assert.doesNotMatch(fs.readFileSync(parsed.job.stdout, 'utf8'), /SHOULD_NOT_RUN/);
   } finally { await h.close(); }
 });
+test('recorder derives valid jobId from hidden dot-prefixed run directories while rejecting explicit invalid --job-id', { skip: !hasPython3 && 'python3 unavailable in this environment' }, async () => {
+  const h = createHarness(); try {
+    const hidden = path.join(h.cwd, '.pkg-run-1');
+    const ok = recorder(h.cwd, hidden, "console.log('HIDDEN_OK')");
+    assert.equal(ok.status, 0, ok.stderr || ok.error?.message);
+    const parsed = result(hidden);
+    assert.equal(parsed.job.jobId, 'pkg-run-1');
+    assert.equal(parsed.status.state, 'succeeded');
+
+    const bad = spawnSync('python3', [wrapper, '--runner', 'fixture', '--runner-id', 'bad-id', '--job-id', '.bad', path.join(h.cwd, 'explicit-bad'), '--', process.execPath, '-e', 'process.exit(0)'], { cwd: h.cwd, encoding: 'utf8', timeout: 10000 });
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr, /job-id/);
+  } finally { await h.close(); }
+});
 test('native tmux task survives observation reload and can be reobserved without rerunning', { skip: !hasTmux }, async () => {
   const h = createHarness(), socket = 'pi-observe-' + randomUUID(), name = 'native-test', root = path.join(h.cwd, 'native-run'); let reconnect;
   const command = ['python3', wrapper, '--runner', 'tmux', '--runner-id', name, root, '--', process.execPath, '-e', "let n=0;const timer=setInterval(()=>{console.log('TMUX-TICK '+(++n));if(n===25){clearInterval(timer);console.log('TMUX-FINAL')}},50)"].map(q).join(' ');

@@ -194,3 +194,86 @@ test('structured source snapshots cannot mutate the live socket observation', as
   started.source.protocols.push('not-live'); const list = await h.snapshots(); assert.deepEqual(list[0].source.protocols, ['feed']);
   list[0].source.protocols.push('also-not-live'); assert.deepEqual((await h.snapshots())[0].source.protocols, ['feed']);
 });
+
+test('strict-schema empty optional strings are normalized without weakening real validation', async t => {
+  const h = harness(t), job = createJob(h.cwd), tool = h.tools.get('Monitor');
+  const startRaw = {
+    action: 'start', id: '', loopPrompt: '', mode: 'events', description: 'strict model job',
+    persistent: false, notify: { output: '' },
+    source: { kind: 'job', manifest: job.manifestPath, host: '', from: '' },
+    watches: [{ id: 'done', text: 'DONE', stream: '', notify: '' }],
+  };
+  const preparedStart = tool.prepareArguments(startRaw);
+  const validatedStart = validateToolArguments(tool, { name: 'Monitor', arguments: preparedStart });
+  const started = (await h.call('Monitor', validatedStart)).details;
+  assert.equal(started.kind, 'job');
+  assert.equal(started.source.host, undefined);
+  assert.equal(started.source.from, 'tail');
+  assert.equal(started.notify.output, 'turn');
+
+  // Direct execute fallback (without prior prepareArguments) works for file source with empty stderr/host.
+  const fileRes = (await h.call('Monitor', {
+    action: '', id: '', loopPrompt: '', mode: '', description: 'strict file',
+    source: { kind: 'file', stdout: job.stdout, stderr: '', host: '', from: '' },
+  })).details;
+  assert.equal(fileRes.kind, 'file');
+  assert.equal(fileRes.source.stdout, job.stdout);
+  assert.equal(fileRes.source.stderr, undefined);
+
+  // Update tolerates empty omitted description/loopPrompt while still rejecting non-empty forbidden fields and empty id.
+  const updPrepared = tool.prepareArguments({ action: 'update', id: fileRes.taskId, description: '', loopPrompt: '', watches: [{ id: 'e', text: 'ERR', stream: '', notify: '' }], notify: { output: 'context' } });
+  const updValidated = validateToolArguments(tool, { name: 'Monitor', arguments: updPrepared });
+  const updated = (await h.call('Monitor', updValidated)).details;
+  assert.equal(updated.updated, true);
+
+  // Strict all-fields-required update with placeholder empty ws source succeeds without mutating source/lifetime.
+  const strictPlaceholderUpd = tool.prepareArguments({
+    action: 'update', id: fileRes.taskId, description: 'Update log watches', loopPrompt: '',
+    mode: 'events', persistent: false, timeout_ms: 1000,
+    source: { kind: 'ws', url: '', protocols: [] },
+    notify: { output: 'turn' },
+    watches: [{ id: 'fatal', text: 'FATAL_ERR', stream: 'stdout', notify: 'turn', once: false }],
+  });
+  const strictPlaceholderRes = (await h.call('Monitor', validateToolArguments(tool, { name: 'Monitor', arguments: strictPlaceholderUpd }))).details;
+  assert.equal(strictPlaceholderRes.updated, true);
+  assert.equal(strictPlaceholderRes.source.kind, 'file');
+  assert.equal(strictPlaceholderRes.source.stdout, job.stdout);
+  assert.deepEqual(strictPlaceholderRes.watches.map(w => w.id), ['fatal']);
+
+  // Strict all-fields-required update echoing the exact unchanged running source also succeeds, while a changed source still fails.
+  const strictEchoUpd = tool.prepareArguments({
+    action: 'update', id: fileRes.taskId, description: 'strict file', loopPrompt: '',
+    mode: 'events', persistent: false, timeout_ms: 3600000,
+    source: { kind: 'file', stdout: job.stdout, stderr: '', host: '', from: 'tail' },
+    notify: { output: 'context' },
+    watches: [{ id: 'ready', text: 'READY', stream: 'stdout', notify: 'context', once: true }],
+  });
+  const strictEchoRes = (await h.call('Monitor', validateToolArguments(tool, { name: 'Monitor', arguments: strictEchoUpd }))).details;
+  assert.equal(strictEchoRes.updated, true);
+  assert.equal(strictEchoRes.notify.output, 'context');
+
+  // Strict completion start with empty watches=[] succeeds, while non-empty watches on completion still rejects.
+  const strictCompletion = tool.prepareArguments({
+    action: 'start', id: '', loopPrompt: '', mode: 'completion', description: 'strict completion',
+    persistent: false, notify: { output: 'turn' }, timeout_ms: 7200000,
+    source: { kind: 'job', manifest: job.manifestPath, host: '', from: 'tail' },
+    watches: [],
+  });
+  const strictCompletionRes = (await h.call('Monitor', validateToolArguments(tool, { name: 'Monitor', arguments: strictCompletion }))).details;
+  assert.equal(strictCompletionRes.kind, 'job');
+  assert.equal(strictCompletionRes.mode, 'completion');
+
+  for (const invalid of [
+    { source: job.source, description: '' },
+    { source: { kind: 'file', stdout: '', stderr: '' }, description: 'no streams' },
+    { source: { kind: 'job', manifest: job.manifestPath, host: '   ' }, description: 'whitespace host' },
+    { source: job.source, description: 'non-empty id on start', id: 'old' },
+    { action: 'start', id: '', loopPrompt: '', mode: 'completion', description: 'non-empty watches on completion', source: { kind: 'job', manifest: job.manifestPath, host: '', from: 'tail' }, watches: [{ id: 'e', text: 'ERR' }] },
+    { action: 'update', id: '', notify: { output: 'none' } },
+    { action: 'update', id: fileRes.taskId, description: 'renamed' },
+    { action: 'update', id: fileRes.taskId, description: 'changed source', mode: 'events', persistent: false, timeout_ms: 1000, source: job.source, notify: { output: 'turn' }, watches: [] },
+    { action: 'update', id: fileRes.taskId, description: 'placeholder with loopPrompt', loopPrompt: 'hijack', mode: 'events', persistent: false, timeout_ms: 1000, source: { kind: 'ws', url: '', protocols: [] }, notify: { output: 'turn' }, watches: [] },
+  ]) {
+    await assert.rejects(h.call('Monitor', invalid), undefined, JSON.stringify(invalid));
+  }
+});
